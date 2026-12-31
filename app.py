@@ -1,4 +1,4 @@
-import os, sqlite3, hashlib, secrets, time, datetime as dt
+import os, threading, sqlite3, hashlib, secrets, time, datetime as dt
 from functools import wraps
 from flask import Flask, request, session, jsonify, send_file, abort, g
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -10,6 +10,7 @@ DATA = os.environ.get("DATA_DIR", "data")
 for d in ("originals", "thumbs", "previews"): os.makedirs(f"{DATA}/{d}", exist_ok=True)
 IMG = {"jpg","jpeg","png","gif","webp","heic","heif"}
 VID = {"mp4","mov","webm","m4v"}
+LIBRARY = os.path.realpath(os.environ.get("LIBRARY_DIR", "/library"))
 
 app = Flask(__name__)
 kp = f"{DATA}/secret.key"
@@ -37,7 +38,10 @@ with sqlite3.connect(f"{DATA}/library.db") as c:
     CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, user INTEGER, name TEXT);
     CREATE TABLE IF NOT EXISTS album_assets(album INTEGER REFERENCES albums(id) ON DELETE CASCADE,
       asset INTEGER REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album,asset));
+    CREATE TABLE IF NOT EXISTS folders(user INTEGER, path TEXT, UNIQUE(user,path));
     """)
+    if "path" not in [r[1] for r in c.execute("PRAGMA table_info(assets)")]:
+        c.execute("ALTER TABLE assets ADD COLUMN path TEXT")
 
 @app.before_request
 def csrf():
@@ -79,38 +83,89 @@ def login(mode):
 @app.post("/api/logout")
 def logout(): session.clear(); return jsonify(ok=True)
 
+def ingest(src, name, uid, modified, external=False):
+    ext = name.rsplit(".",1)[-1].lower()
+    h = hashlib.sha256()
+    with open(src,"rb") as fh:
+        for chunk in iter(lambda: fh.read(1<<20), b""): h.update(chunk)
+    h = h.hexdigest()
+    old = db().execute("SELECT id,trashed FROM assets WHERE user=? AND hash=?",(uid,h)).fetchone()
+    if old:
+        if external or old["trashed"] != 2: return "duplicate"
+        with db(): db().execute("DELETE FROM assets WHERE id=?",(old["id"],))
+    taken = dt.datetime.fromtimestamp(modified)
+    if ext in IMG:
+        with Image.open(src) as im:
+            ex = im.getexif()
+            raw = ex.get_ifd(0x8769).get(36867) or ex.get(306)
+            try: taken = dt.datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
+            except (TypeError, ValueError): pass
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            for folder, px in (("previews",2048),("thumbs",400)):
+                im.thumbnail((px,px)); im.save(f"{DATA}/{folder}/{h}.jpg", quality=85)
+    size = os.path.getsize(src)
+    if not external: os.replace(src, f"{DATA}/originals/{h}.{ext}")
+    with db():
+        db().execute("INSERT OR IGNORE INTO assets(user,hash,name,ext,taken,size,path) VALUES(?,?,?,?,?,?,?)",
+          (uid,h,name,ext,taken.isoformat(),size,src if external else None))
+    return "ok"
+
 @app.post("/api/upload")
 @auth
 def upload():
     f = request.files["file"]
-    ext = f.filename.rsplit(".",1)[-1].lower()
-    if ext not in IMG | VID: return jsonify(error="Unsupported file type."), 400
+    if f.filename.rsplit(".",1)[-1].lower() not in IMG | VID: return jsonify(error="Unsupported file type."), 400
     tmp = f"{DATA}/originals/.{secrets.token_hex(8)}"
     f.save(tmp)
-    h = hashlib.sha256()
-    with open(tmp,"rb") as fh:
-        for chunk in iter(lambda: fh.read(1<<20), b""): h.update(chunk)
-    h = h.hexdigest()
-    if db().execute("SELECT 1 FROM assets WHERE user=? AND hash=?",(session["uid"],h)).fetchone():
-        os.remove(tmp); return jsonify(duplicate=True)
-    try: taken = dt.datetime.fromtimestamp(int(request.form["modified"])/1000)
-    except (KeyError, ValueError, OSError): taken = dt.datetime.now()
-    if ext in IMG:
+    try:
+        modified = int(request.form.get("modified", time.time()*1000))/1000
+        return jsonify(result=ingest(tmp, f.filename, session["uid"], modified))
+    except Exception:
+        app.logger.exception("upload failed")
+        return jsonify(error="That file could not be read."), 400
+    finally:
+        if os.path.exists(tmp): os.remove(tmp)
+
+scan_state = {"running": False, "added": 0, "failed": 0}
+
+def inside(p): return os.path.commonpath([LIBRARY, os.path.realpath(p)]) == LIBRARY
+
+def scan(uid):
+    with app.app_context():
         try:
-            with Image.open(tmp) as im:
-                ex = im.getexif()
-                raw = ex.get_ifd(0x8769).get(36867) or ex.get(306)
-                try: taken = dt.datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
-                except (TypeError, ValueError): pass
-                im = ImageOps.exif_transpose(im).convert("RGB")
-                for folder, px in (("previews",2048),("thumbs",400)):
-                    im.thumbnail((px,px)); im.save(f"{DATA}/{folder}/{h}.jpg", quality=85)
-        except Exception:
-            os.remove(tmp); return jsonify(error="That image could not be read."), 400
-    os.replace(tmp, f"{DATA}/originals/{h}.{ext}")
-    with db():
-        db().execute("INSERT OR IGNORE INTO assets(user,hash,name,ext,taken,size) VALUES(?,?,?,?,?,?)",
-          (session["uid"],h,f.filename,ext,taken.isoformat(),os.path.getsize(f"{DATA}/originals/{h}.{ext}")))
+            for row in db().execute("SELECT path FROM folders WHERE user=?",(uid,)).fetchall():
+                for root, _, names in os.walk(row["path"]):
+                    for n in names:
+                        p = os.path.join(root, n)
+                        if n.rsplit(".",1)[-1].lower() not in IMG | VID or not inside(p): continue
+                        if db().execute("SELECT 1 FROM assets WHERE user=? AND path=?",(uid,p)).fetchone(): continue
+                        try:
+                            if ingest(p, n, uid, os.path.getmtime(p), True) == "ok": scan_state["added"] += 1
+                        except Exception: scan_state["failed"] += 1
+        finally: scan_state["running"] = False
+
+@app.route("/api/folders", methods=["GET","POST","DELETE"])
+@auth
+def folders():
+    uid = session["uid"]
+    if uid != 1: return jsonify(error="Only the first account can manage folders."), 403
+    if request.method != "GET":
+        p = os.path.realpath(os.path.join(LIBRARY, request.get_json()["path"].strip().lstrip("/")))
+        if request.method == "POST":
+            if not inside(p) or not os.path.isdir(p): return jsonify(error="Folder not found inside the library."), 400
+            with db(): db().execute("INSERT OR IGNORE INTO folders VALUES(?,?)",(uid,p))
+        else:
+            with db(): db().execute("DELETE FROM folders WHERE user=? AND path=?",(uid,p))
+    return jsonify(root=LIBRARY, scan=scan_state,
+                   folders=[r["path"] for r in db().execute("SELECT path FROM folders WHERE user=?",(uid,))])
+
+@app.post("/api/scan")
+@auth
+def start_scan():
+    if session["uid"] != 1: abort(403)
+    if not scan_state["running"]:
+        scan_state.update(running=True, added=0, failed=0)
+        threading.Thread(target=scan, args=(1,), daemon=True).start()
     return jsonify(ok=True)
 
 @app.get("/api/assets")
@@ -118,7 +173,7 @@ def upload():
 def assets():
     a = request.args
     sql, p = "SELECT id,name,ext,taken,fav FROM assets WHERE user=?", [session["uid"]]
-    sql += " AND trashed IS NOT NULL" if a.get("view")=="trash" else " AND trashed IS NULL"
+    sql += " AND trashed=1" if a.get("view")=="trash" else " AND trashed IS NULL"
     if a.get("view")=="fav": sql += " AND fav=1"
     if a.get("album"): sql += " AND id IN (SELECT asset FROM album_assets WHERE album=?)"; p.append(a["album"])
     if a.get("q"): sql += " AND (name LIKE ? OR taken LIKE ?)"; p += [f"%{a['q']}%"]*2
@@ -129,7 +184,7 @@ def assets():
 def file(kind, i):
     r = own(i)
     if kind=="original" or r["ext"] in VID:
-        return send_file(os.path.abspath(f"{DATA}/originals/{r['hash']}.{r['ext']}"),
+        return send_file(r["path"] or os.path.abspath(f"{DATA}/originals/{r['hash']}.{r['ext']}"),
                          download_name=r["name"], as_attachment=request.args.get("dl")=="1", conditional=True)
     return send_file(os.path.abspath(f"{DATA}/{kind}s/{r['hash']}.jpg"), max_age=86400)
 
@@ -143,7 +198,8 @@ def action(i, act):
         elif act=="restore": db().execute("UPDATE assets SET trashed=NULL WHERE id=?",(i,))
         else:
             if not r["trashed"]: abort(400)
-            db().execute("DELETE FROM assets WHERE id=?",(i,))
+            if r["path"]: db().execute("UPDATE assets SET trashed=2 WHERE id=?",(i,))
+            else: db().execute("DELETE FROM assets WHERE id=?",(i,))
     if act=="delete" and not db().execute("SELECT 1 FROM assets WHERE hash=?",(r["hash"],)).fetchone():
         for p in (f"originals/{r['hash']}.{r['ext']}", f"thumbs/{r['hash']}.jpg", f"previews/{r['hash']}.jpg"):
             if os.path.exists(f"{DATA}/{p}"): os.remove(f"{DATA}/{p}")
