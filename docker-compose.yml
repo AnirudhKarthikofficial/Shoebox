@@ -1,0 +1,19 @@
+name: shoebox
+services:
+  shoebox:
+    image: ghcr.io/anirudhkarthikofficial/shoebox:latest
+    container_name: shoebox
+    ports: ["8095:8000"]
+    environment:
+      DATA_DIR: /data
+      ALLOW_SIGNUP: "0"   # set to "1" to let others register
+    volumes: ["/DATA/AppData/shoebox:/data"]
+    restart: unless-stopped
+x-casaos:
+  architectures: [amd64, arm64]
+  main: shoebox
+  port_map: "8095"
+  scheme: http
+  index: /
+  title:
+    en_us: Shoebox

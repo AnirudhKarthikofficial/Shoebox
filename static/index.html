@@ -1,0 +1,76 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shoebox</title>
+<style>
+:root{color-scheme:light dark;--bg:#fbfcfd;--fg:#17222e;--line:#d5dde5;--acc:#1f5fd1}
+@media(prefers-color-scheme:dark){:root{--bg:#121a23;--fg:#e8eef4;--line:#2d3a48;--acc:#83adff}}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 12px}
+button{cursor:pointer}button.on{border-color:var(--acc);color:var(--acc)}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:8px;flex-wrap:wrap;z-index:1}
+h1{font-size:20px;margin:0 8px 0 0}h2{font-size:17px;margin:24px 16px 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:3px;padding:0 3px}
+.grid>*{width:100%;aspect-ratio:1;object-fit:cover;cursor:pointer;border:0;padding:0;border-radius:0}
+#login{max-width:280px;margin:15vh auto;display:grid;gap:10px}
+dialog{background:var(--bg);color:var(--fg);border:0;border-radius:8px;max-width:95vw}
+dialog img,dialog video{max-width:90vw;max-height:75vh;display:block}
+#bar{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}[hidden]{display:none!important}
+</style>
+<form id="login" hidden><h1>Shoebox</h1><input name="name" placeholder="Username" required>
+<input name="password" type="password" placeholder="Password" required>
+<button>Sign in</button><button type="button" id="reg">Create account</button><p id="err"></p></form>
+<div id="app" hidden><header><h1>Shoebox</h1>
+<button data-v="">Photos</button><button data-v="fav">Favorites</button><button data-v="trash">Trash</button>
+<select id="albums"></select><button id="newAl">New album</button>
+<input id="q" type="search" placeholder="Search name or 2026-07">
+<button id="up">Upload</button><input id="files" type="file" multiple accept="image/*,video/*,.heic" hidden>
+<button id="out">Sign out</button><span id="status" role="status"></span></header><main id="main"></main></div>
+<dialog id="dlg"><div id="media"></div><div id="bar"></div></dialog>
+<script>
+const $=s=>document.querySelector(s);let view="",list=[],albums=[],cur=0;
+async function api(u,o={}){o.headers={"X-Shoebox":"1",...o.headers};const r=await fetch(u,o);
+ const j=await r.json().catch(()=>({error:"Request failed ("+r.status+")."}));
+ if(r.status==401&&!u.includes("login"))showLogin();if(!r.ok)throw Error(j.error);return j}
+const post=(u,b)=>api(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});
+function showLogin(){$("#app").hidden=true;$("#login").hidden=false}
+const isVid=a=>["mp4","mov","webm","m4v"].includes(a.ext);
+function el(t,p={}){return Object.assign(document.createElement(t),p)}
+async function load(){
+ const al=$("#albums").value;
+ list=await api("/api/assets?"+new URLSearchParams({view,album:al,q:$("#q").value}));
+ $("#login").hidden=true;$("#app").hidden=false;
+ albums=await api("/api/albums");
+ $("#albums").replaceChildren(new Option("All albums",""),...albums.map(a=>new Option(a.name,a.id)));$("#albums").value=al;
+ document.querySelectorAll("[data-v]").forEach(b=>b.classList.toggle("on",b.dataset.v==view));
+ const main=$("#main");main.replaceChildren();let month="",grid;
+ list.forEach((a,i)=>{const m=new Date(a.taken).toLocaleDateString(undefined,{month:"long",year:"numeric"});
+  if(m!=month){month=m;grid=el("div",{className:"grid"});main.append(el("h2",{textContent:m}),grid)}
+  const t=isVid(a)?el("button",{textContent:"▶ "+a.name}):el("img",{src:"/file/thumb/"+a.id,alt:a.name,loading:"lazy",tabIndex:0});
+  t.onclick=()=>open(i);t.onkeydown=e=>{if(e.key=="Enter")open(i)};grid.append(t)});
+ if(!list.length)main.append(el("h2",{textContent:"Nothing here yet. Upload photos or drop them on this page."}))}
+function open(i){cur=i;const a=list[i];
+ $("#media").replaceChildren(isVid(a)?el("video",{src:"/file/original/"+a.id,controls:true}):el("img",{src:"/file/preview/"+a.id,alt:a.name}));
+ const b=(t,f)=>el("button",{textContent:t,onclick:f});
+ const act=async n=>{await post(`/api/assets/${a.id}/${n}`);$("#dlg").close();load()};
+ const sel=el("select");sel.append(new Option("Add to album",""),...albums.map(x=>new Option(x.name,x.id)));
+ sel.onchange=async()=>{if(sel.value){await post(`/api/albums/${sel.value}/add/${a.id}`);sel.value=""}};
+ $("#bar").replaceChildren(b("Previous",()=>i&&open(i-1)),b("Next",()=>i<list.length-1&&open(i+1)),
+  ...(view=="trash"?[b("Restore",()=>act("restore")),b("Delete forever",()=>act("delete"))]
+   :[b(a.fav?"Unfavorite":"Favorite",()=>act("fav")),sel,b("Move to trash",()=>act("trash"))]),
+  b("Download",()=>location="/file/original/"+a.id+"?dl=1"),b("Close",()=>$("#dlg").close()));
+ if(!$("#dlg").open)$("#dlg").showModal()}
+async function upload(files){let n=0,bad=0;
+ for(const f of files){$("#status").textContent=`Uploading ${++n} of ${files.length}`;
+  const d=new FormData();d.append("file",f);d.append("modified",f.lastModified);
+  try{await api("/api/upload",{method:"POST",body:d})}catch{bad++}}
+ $("#status").textContent=bad?`${bad} file(s) failed to upload`:"Upload complete";load()}
+async function sign(mode){try{await post("/api/"+mode,Object.fromEntries(new FormData($("#login"))));$("#err").textContent="";load()}
+ catch(e){$("#err").textContent=e.message}}
+$("#login").onsubmit=e=>{e.preventDefault();sign("login")};$("#reg").onclick=()=>sign("register");
+$("#up").onclick=()=>$("#files").click();$("#files").onchange=e=>upload([...e.target.files]);
+ondragover=e=>e.preventDefault();ondrop=e=>{e.preventDefault();if(!$("#app").hidden)upload([...e.dataTransfer.files])};
+document.querySelectorAll("[data-v]").forEach(b=>b.onclick=()=>{view=b.dataset.v;load()});
+$("#albums").onchange=load;$("#q").onchange=load;
+$("#newAl").onclick=async()=>{const name=prompt("Album name");if(name){await post("/api/albums",{name});load()}};
+$("#out").onclick=async()=>{await post("/api/logout");showLogin()};
+load().catch(showLogin);
+</script>
