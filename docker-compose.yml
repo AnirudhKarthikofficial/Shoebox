@@ -7,7 +7,9 @@ services:
     environment:
       DATA_DIR: /data
       ALLOW_SIGNUP: "0"   # set to "1" to let others register
-    volumes: ["/DATA/AppData/shoebox:/data"]
+    volumes:
+      - /DATA/AppData/shoebox:/data
+      - /DATA/Gallery:/library:ro
     restart: unless-stopped
 x-casaos:
   architectures: [amd64, arm64]
