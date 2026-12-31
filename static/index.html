@@ -1,20 +1,6 @@
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Shoebox</title>
-<style>
-:root{color-scheme:light dark;--bg:#fbfcfd;--fg:#17222e;--line:#d5dde5;--acc:#1f5fd1}
-@media(prefers-color-scheme:dark){:root{--bg:#121a23;--fg:#e8eef4;--line:#2d3a48;--acc:#83adff}}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
-button,input,select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 12px}
-button{cursor:pointer}button.on{border-color:var(--acc);color:var(--acc)}
-header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:8px;flex-wrap:wrap;z-index:1}
-h1{font-size:20px;margin:0 8px 0 0}h2{font-size:17px;margin:24px 16px 8px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:3px;padding:0 3px}
-.grid>*{width:100%;aspect-ratio:1;object-fit:cover;cursor:pointer;border:0;padding:0;border-radius:0}
-#login{max-width:280px;margin:15vh auto;display:grid;gap:10px}
-dialog{background:var(--bg);color:var(--fg);border:0;border-radius:8px;max-width:95vw}
-dialog img,dialog video{max-width:90vw;max-height:75vh;display:block}
-#bar{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}[hidden]{display:none!important}
-</style>
+<link rel="stylesheet" href="/static/style.css">
 <form id="login" hidden><h1>Shoebox</h1><input name="name" placeholder="Username" required>
 <input name="password" type="password" placeholder="Password" required>
 <button>Sign in</button><button type="button" id="reg">Create account</button><p id="err"></p></form>
@@ -22,9 +8,12 @@ dialog img,dialog video{max-width:90vw;max-height:75vh;display:block}
 <button data-v="">Photos</button><button data-v="fav">Favorites</button><button data-v="trash">Trash</button>
 <select id="albums"></select><button id="newAl">New album</button>
 <input id="q" type="search" placeholder="Search name or 2026-07">
-<button id="up">Upload</button><input id="files" type="file" multiple accept="image/*,video/*,.heic" hidden>
+<button id="fold">Folders</button><button id="up">Upload</button><input id="files" type="file" multiple accept="image/*,video/*,.heic" hidden>
 <button id="out">Sign out</button><span id="status" role="status"></span></header><main id="main"></main></div>
 <dialog id="dlg"><div id="media"></div><div id="bar"></div></dialog>
+<dialog id="fdlg"><h2>Library folders</h2><p id="froot"></p><ul id="flist"></ul>
+<form id="fadd"><input id="fpath" placeholder="Folder name, e.g. family/2025" required><button>Add folder</button></form>
+<p id="fmsg" role="status"></p><button id="scan">Scan now</button> <button id="fclose">Close</button></dialog>
 <script>
 const $=s=>document.querySelector(s);let view="",list=[],albums=[],cur=0;
 async function api(u,o={}){o.headers={"X-Shoebox":"1",...o.headers};const r=await fetch(u,o);
@@ -72,5 +61,15 @@ document.querySelectorAll("[data-v]").forEach(b=>b.onclick=()=>{view=b.dataset.v
 $("#albums").onchange=load;$("#q").onchange=load;
 $("#newAl").onclick=async()=>{const name=prompt("Album name");if(name){await post("/api/albums",{name});load()}};
 $("#out").onclick=async()=>{await post("/api/logout");showLogin()};
+async function folders(method,path){
+ try{const j=await api("/api/folders",method?{method,headers:{"Content-Type":"application/json"},body:JSON.stringify({path})}:{});
+  $("#froot").textContent="Folders inside "+j.root+" on the server.";
+  $("#flist").replaceChildren(...j.folders.map(p=>{const li=el("li",{textContent:p});li.append(el("button",{textContent:"Remove",onclick:()=>folders("DELETE",p.slice(j.root.length))}));return li}));
+  const s=j.scan;$("#fmsg").textContent=s.running?`Scanning, ${s.added} added`:`${s.added} added, ${s.failed} failed in the last scan`;
+  if(s.running)setTimeout(folders,2000);else if(s.added)load()}
+ catch(e){$("#fmsg").textContent=e.message}}
+$("#fold").onclick=()=>{$("#fdlg").showModal();folders()};
+$("#fadd").onsubmit=e=>{e.preventDefault();folders("POST",$("#fpath").value);$("#fpath").value=""};
+$("#scan").onclick=async()=>{await post("/api/scan");folders()};$("#fclose").onclick=()=>$("#fdlg").close();
 load().catch(showLogin);
 </script>
