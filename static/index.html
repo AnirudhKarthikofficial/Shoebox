@@ -160,6 +160,17 @@
       <input id="signupEnabled" type="checkbox">
     </label>
     <p id="adminMsg" class="dialog-message" role="status"></p>
+    <section class="admin-section" aria-labelledby="storageTitle">
+      <h3 id="storageTitle">Photo storage location</h3>
+      <p class="dialog-copy">Choose a folder inside Shoebox’s writable data volume. Shoebox moves uploaded originals and generated previews there; folders connected from the read-only library stay where they are. Keep enough free space for a temporary copy during the move.</p>
+      <p id="storageCurrent" class="storage-current"></p>
+      <form id="storageForm" class="storage-form">
+        <label for="storagePath">Folder inside <code>/data</code> (leave blank for the default)</label>
+        <input id="storagePath" name="path" maxlength="512" placeholder="For example: photos" autocomplete="off">
+        <button id="storageApply" class="button button-secondary" type="submit">Change storage location</button>
+      </form>
+      <p id="storageMsg" class="dialog-message" role="status" aria-live="polite"></p>
+    </section>
     <section class="admin-section" aria-labelledby="addUserTitle">
       <h3 id="addUserTitle">Add a user</h3>
       <form id="userForm" class="user-form">

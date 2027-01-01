@@ -23,6 +23,8 @@ Shoebox is a self-hosted photo and video library. It stores uploaded originals i
 4. Open `http://127.0.0.1:8095` on the Docker host. The port is bound to loopback by default. Put Shoebox behind an HTTPS reverse proxy for remote access.
 5. Create the first account. It becomes the administrator. The administrator can add named users and optionally enable public account creation from the Admin panel.
 
+The administrator can also change the photo-storage folder from the Admin panel without changing environment variables. Enter a folder relative to Shoebox's writable `/data` volume (for example, `photos`); Shoebox verifies a copy of uploaded originals and generated previews before switching over. Keep enough free space for the temporary copy. Folders indexed from the read-only `/library` mount remain in place. This setting cannot select arbitrary host paths that Docker has not mounted into `/data`.
+
 You can change the host bind address and port with `SHOEBOX_BIND` and `SHOEBOX_PORT`. Binding to `0.0.0.0` exposes the app to the network; only do so on a trusted network, and use HTTPS for credentials and session cookies.
 
 ## Run the Docker image directly
@@ -62,7 +64,7 @@ Set `UPLOAD_LIMIT_MB` to adjust the maximum request size and `MAX_IMAGE_PIXELS` 
 
 ## Updates
 
-GitHub Actions publishes the `latest` image and a commit-specific image tag after changes are pushed to `main`. While signed in, Shoebox checks the latest successful image-build workflow on GitHub and displays update instructions when a newer build is available. It does not update the running container automatically.
+GitHub Actions publishes the `latest` image after changes are pushed to `main`. While signed in, Shoebox checks the latest successful image-build workflow on GitHub and displays update instructions when a newer build is available. It does not update the running container automatically.
 
 For Compose, run:
 

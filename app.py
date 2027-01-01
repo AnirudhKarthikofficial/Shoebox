@@ -1,4 +1,4 @@
-import os, threading, sqlite3, hashlib, secrets, time, datetime as dt, json, warnings
+import os, threading, sqlite3, hashlib, secrets, time, datetime as dt, json, warnings, shutil
 import urllib.error, urllib.request
 from functools import wraps
 from urllib.parse import urlsplit
@@ -13,7 +13,7 @@ register_heif_opener()
 DATA = os.path.abspath(os.environ.get("DATA_DIR", "data"))
 if os.name == "posix": os.umask(0o077)
 os.makedirs(DATA, mode=0o700, exist_ok=True)
-for d in ("originals", "thumbs", "previews"):
+for d in ("originals", "thumbs", "previews", ".upload-tmp"):
     path = os.path.join(DATA, d)
     os.makedirs(path, mode=0o700, exist_ok=True)
     if os.name == "posix": os.chmod(path, 0o700)
@@ -31,6 +31,10 @@ UPDATE_CHECK_INTERVAL = 15 * 60
 update_cache = {"checked_at": 0, "sha": None, "url": None}
 update_lock = threading.Lock()
 scan_lock = threading.Lock()
+storage_lock = threading.RLock()
+storage_state_lock = threading.Lock()
+storage_state = {"running": False, "path": ".", "copied": 0, "total": 0,
+                 "error": None, "warning": None}
 
 app = Flask(__name__)
 def load_secret_key():
@@ -123,6 +127,7 @@ try:
         """)
         connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('signup_enabled',?)",
                            ("1" if os.environ.get("ALLOW_SIGNUP") == "1" else "0",))
+        connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('storage_path','.')")
         if "path" not in [r[1] for r in connection.execute("PRAGMA table_info(assets)")]:
             connection.execute("ALTER TABLE assets ADD COLUMN path TEXT")
         user_columns = [row[1] for row in connection.execute("PRAGMA table_info(users)")]
@@ -134,6 +139,152 @@ try:
 finally:
     connection.close()
 if os.name == "posix": os.chmod(os.path.join(DATA, "library.db"), 0o600)
+
+def normalize_storage_path(path):
+    if not isinstance(path, str) or len(path) > 512 or "\x00" in path:
+        raise ValueError("Enter a folder path relative to the data directory.")
+    path = path.strip().replace("\\", "/")
+    if path in ("", "."):
+        return "."
+    parts = path.split("/")
+    if (any(part in ("", ".", "..") for part in parts) or path.startswith("/")
+            or any(any(char in part for char in '<>:"|?*') or part.endswith((" ", ".")) for part in parts)):
+        raise ValueError("Choose a folder inside the data directory, not an absolute path or parent folder.")
+    data_root = os.path.realpath(DATA)
+    destination = os.path.realpath(os.path.join(DATA, *parts))
+    try:
+        common = os.path.commonpath([data_root, destination])
+    except ValueError as error:
+        raise ValueError("Choose a folder inside the data directory.") from error
+    if common != data_root:
+        raise ValueError("Choose a folder inside the data directory.")
+    current = data_root
+    for part in parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise ValueError("Storage folders cannot contain symbolic links.")
+    if os.path.lexists(destination) and not os.path.isdir(destination):
+        raise ValueError("The selected storage path is not a folder.")
+    return "/".join(parts)
+
+def storage_root(path=None):
+    if path is None:
+        row = db().execute("SELECT value FROM settings WHERE key='storage_path'").fetchone()
+        path = row["value"] if row else "."
+    path = normalize_storage_path(path)
+    return os.path.realpath(os.path.join(DATA, *([] if path == "." else path.split("/"))))
+
+def ensure_storage_directories(root):
+    for name in ("originals", "thumbs", "previews"):
+        directory = os.path.join(root, name)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if os.path.islink(directory):
+            raise ValueError("Storage folders cannot contain symbolic links.")
+        if os.name == "posix":
+            os.chmod(directory, 0o700)
+
+def update_storage_state(**values):
+    with storage_state_lock:
+        storage_state.update(values)
+
+def get_storage_state():
+    with storage_state_lock:
+        return dict(storage_state)
+
+class InvalidMediaError(ValueError):
+    pass
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def migrate_storage(new_path):
+    copied = []
+    committed = False
+    try:
+        with app.app_context(), storage_lock:
+            old_path = db().execute("SELECT value FROM settings WHERE key='storage_path'").fetchone()["value"]
+            old_root, new_root = storage_root(old_path), storage_root(new_path)
+            ensure_storage_directories(new_root)
+            assets = db().execute(
+                "SELECT hash,ext,path FROM assets WHERE trashed IS NULL OR trashed=1"
+            ).fetchall()
+            files = set()
+            for asset in assets:
+                if not asset["path"]:
+                    files.add(f"originals/{asset['hash']}.{asset['ext']}")
+                if asset["ext"] in IMG:
+                    files.add(f"thumbs/{asset['hash']}.jpg")
+                    files.add(f"previews/{asset['hash']}.jpg")
+            files = sorted(files)
+            update_storage_state(stage="copying", copied=0, total=len(files))
+            copied_count = 0
+            for relative in files:
+                source = os.path.join(old_root, *relative.split("/"))
+                destination = os.path.join(new_root, *relative.split("/"))
+                if not os.path.isfile(source) or os.path.islink(source):
+                    raise OSError(f"Cannot move storage because a managed file is missing or unsafe: {relative}")
+                os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+                if os.path.islink(os.path.dirname(destination)):
+                    raise OSError(f"Cannot move storage into a symbolic link: {relative}")
+                if os.path.exists(destination):
+                    if os.path.islink(destination) or file_digest(source) != file_digest(destination):
+                        raise OSError(f"The destination already contains a different file: {relative}")
+                else:
+                    temporary = destination + "." + secrets.token_hex(8) + ".tmp"
+                    try:
+                        shutil.copy2(source, temporary)
+                        if file_digest(source) != file_digest(temporary):
+                            raise OSError(f"Storage copy verification failed: {relative}")
+                        os.replace(temporary, destination)
+                        copied.append(destination)
+                    finally:
+                        if os.path.exists(temporary):
+                            os.remove(temporary)
+                copied_count += 1
+                update_storage_state(copied=copied_count)
+
+            with db():
+                db().execute("UPDATE settings SET value=? WHERE key='storage_path'", (new_path,))
+            committed = True
+            update_storage_state(stage="cleanup", path=new_path)
+
+            cleanup_errors = []
+            for relative in files:
+                source = os.path.join(old_root, *relative.split("/"))
+                if source != os.path.join(new_root, *relative.split("/")):
+                    try:
+                        os.remove(source)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        cleanup_errors.append(str(error))
+            for name in ("originals", "thumbs", "previews"):
+                try:
+                    os.rmdir(os.path.join(old_root, name))
+                except OSError:
+                    pass
+            if old_root != os.path.realpath(DATA):
+                try:
+                    os.rmdir(old_root)
+                except OSError:
+                    pass
+            warning = "Storage changed, but some old files could not be removed." if cleanup_errors else None
+            if cleanup_errors:
+                app.logger.warning("Storage migration completed with cleanup errors: %s", cleanup_errors)
+            update_storage_state(running=False, stage="complete", error=None, warning=warning)
+    except Exception as error:
+        if not committed:
+            for destination in copied:
+                try:
+                    os.remove(destination)
+                except OSError:
+                    app.logger.exception("Could not remove an incomplete storage copy: %s", destination)
+        app.logger.exception("Storage migration failed.")
+        update_storage_state(running=False, stage="error", error=str(error), warning=None)
 
 @app.before_request
 def csrf():
@@ -166,6 +317,14 @@ def security_headers(response):
     if request.path.startswith("/api/") or request.path.startswith("/file/") or request.path in {"/", "/healthz"}:
         response.headers["Cache-Control"] = "no-store"
     return response
+
+@app.errorhandler(413)
+def request_too_large(error):
+    if request.path.startswith("/api/"):
+        message = (f"Upload exceeds the {UPLOAD_LIMIT_MB} MB limit."
+                   if request.path == "/api/upload" else "Request body is too large.")
+        return jsonify(error=message), 413
+    return error
 
 def rate_limit_key(scope):
     address = request.remote_addr or "unknown"
@@ -362,6 +521,39 @@ def admin_settings():
                          ("1" if enabled else "0",))
     return jsonify(signup_enabled=signup_enabled())
 
+@app.route("/api/admin/storage", methods=["GET", "PATCH"])
+@auth
+def admin_storage():
+    if session["uid"] != 1: abort(403)
+    if request.method == "GET":
+        row = db().execute("SELECT value FROM settings WHERE key='storage_path'").fetchone()
+        return jsonify(root=DATA, path=row["value"] if row else ".",
+                       absolute_path=storage_root(row["value"] if row else "."),
+                       migration=get_storage_state())
+
+    body = request.get_json(silent=True)
+    try:
+        new_path = normalize_storage_path(body.get("path") if isinstance(body, dict) else None)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    with storage_state_lock:
+        if storage_state["running"]:
+            return jsonify(error="A storage change is already in progress."), 409
+        current = db().execute("SELECT value FROM settings WHERE key='storage_path'").fetchone()
+        current_path = current["value"] if current else "."
+        if new_path == current_path:
+            return jsonify(ok=True, path=current_path, migration=dict(storage_state))
+        storage_state.update(running=True, stage="starting", path=current_path,
+                             target_path=new_path, copied=0, total=0, error=None, warning=None)
+        try:
+            threading.Thread(target=migrate_storage, args=(new_path,), daemon=True).start()
+        except RuntimeError:
+            storage_state.update(running=False, stage="error",
+                                 error="Could not start the storage change.", warning=None)
+            app.logger.exception("Could not start the storage migration thread.")
+            return jsonify(error="Could not start the storage change."), 500
+    return jsonify(ok=True, path=current_path, target_path=new_path), 202
+
 @app.post("/api/password")
 @auth
 def change_password():
@@ -387,6 +579,12 @@ def change_password():
 def logout(): session.clear(); return jsonify(ok=True)
 
 def ingest(src, name, uid, modified, external=False):
+    with storage_lock:
+        return _ingest_locked(src, name, uid, modified, external)
+
+def _ingest_locked(src, name, uid, modified, external=False):
+    root = storage_root()
+    ensure_storage_directories(root)
     ext = name.rsplit(".",1)[-1].lower()
     h = hashlib.sha256()
     with open(src,"rb") as fh:
@@ -398,25 +596,37 @@ def ingest(src, name, uid, modified, external=False):
         with db(): db().execute("DELETE FROM assets WHERE id=?",(old["id"],))
     taken = dt.datetime.fromtimestamp(modified)
     if ext in IMG:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(src) as im:
-                im.verify()
-            with Image.open(src) as im:
-                ex = im.getexif()
-                try:
-                    raw = ex.get_ifd(0x8769).get(36867) or ex.get(306)
-                except (KeyError, TypeError, ValueError):
-                    raw = ex.get(306)
-                try: taken = dt.datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
-                except (TypeError, ValueError): pass
-                im = ImageOps.exif_transpose(im).convert("RGB")
-                for folder, px in (("previews",2048),("thumbs",400)):
-                    thumbnail = im.copy()
-                    thumbnail.thumbnail((px,px))
-                    thumbnail.save(f"{DATA}/{folder}/{h}.jpg", quality=85)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(src) as im:
+                    im.verify()
+                with Image.open(src) as im:
+                    ex = im.getexif()
+                    try:
+                        raw = ex.get_ifd(0x8769).get(36867) or ex.get(306)
+                    except (KeyError, TypeError, ValueError):
+                        raw = ex.get(306)
+                    try: taken = dt.datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
+                    except (TypeError, ValueError): pass
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+        except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+            raise InvalidMediaError("The uploaded image is invalid or exceeds the configured pixel limit.") from error
+        for folder, px in (("previews",2048),("thumbs",400)):
+            thumbnail = im.copy()
+            thumbnail.thumbnail((px,px))
+            thumbnail.save(os.path.join(root, folder, f"{h}.jpg"), quality=85)
+    elif ext in VID:
+        with open(src, "rb") as video:
+            header = video.read(16)
+        valid_container = (
+            header.startswith(b"\x1a\x45\xdf\xa3") if ext == "webm"
+            else len(header) >= 12 and header[4:8] == b"ftyp"
+        )
+        if not valid_container:
+            raise InvalidMediaError("The uploaded file is not a supported video.")
     size = os.path.getsize(src)
-    if not external: os.replace(src, f"{DATA}/originals/{h}.{ext}")
+    if not external: os.replace(src, os.path.join(root, "originals", f"{h}.{ext}"))
     with db():
         db().execute("INSERT OR IGNORE INTO assets(user,hash,name,ext,taken,size,path) VALUES(?,?,?,?,?,?,?)",
           (uid,h,name,ext,taken.isoformat(),size,src if external else None))
@@ -433,14 +643,19 @@ def upload():
         return jsonify(error="Choose a file with a supported extension."), 400
     if filename.rsplit(".", 1)[-1].lower() not in IMG | VID:
         return jsonify(error="Unsupported file type."), 400
-    tmp = f"{DATA}/originals/.{secrets.token_hex(8)}"
-    f.save(tmp)
+    tmp = os.path.join(DATA, ".upload-tmp", secrets.token_hex(8))
     try:
+        f.save(tmp)
         modified = int(request.form.get("modified", time.time()*1000))/1000
         return jsonify(result=ingest(tmp, filename, session["uid"], modified))
+    except (InvalidMediaError, ValueError, OverflowError, TypeError) as error:
+        return jsonify(error=str(error) or "That file could not be read."), 400
+    except (sqlite3.Error, OSError):
+        app.logger.exception("Upload storage failed.")
+        return jsonify(error="Shoebox could not save that file. Check available storage and try again."), 500
     except Exception:
-        app.logger.exception("upload failed")
-        return jsonify(error="That file could not be read."), 400
+        app.logger.exception("Unexpected upload failure.")
+        return jsonify(error="Shoebox could not complete the upload."), 500
     finally:
         if os.path.exists(tmp): os.remove(tmp)
 
@@ -509,27 +724,32 @@ def assets():
 @app.get("/file/<any(thumb,preview,original):kind>/<int:i>")
 @auth
 def file(kind, i):
-    r = own(i)
-    if kind=="original" or r["ext"] in VID:
-        return send_file(r["path"] or os.path.abspath(f"{DATA}/originals/{r['hash']}.{r['ext']}"),
-                         download_name=r["name"], as_attachment=request.args.get("dl")=="1", conditional=True)
-    return send_file(os.path.abspath(f"{DATA}/{kind}s/{r['hash']}.jpg"), max_age=86400)
+    with storage_lock:
+        r = own(i)
+        root = storage_root()
+        if kind=="original" or r["ext"] in VID:
+            return send_file(r["path"] or os.path.join(root, "originals", f"{r['hash']}.{r['ext']}"),
+                             download_name=r["name"], as_attachment=request.args.get("dl")=="1", conditional=True)
+        return send_file(os.path.join(root, f"{kind}s", f"{r['hash']}.jpg"), max_age=86400)
 
 @app.post("/api/assets/<int:i>/<any(fav,trash,restore,delete):act>")
 @auth
 def action(i, act):
-    r = own(i)
-    with db():
-        if act=="fav": db().execute("UPDATE assets SET fav=1-fav WHERE id=?",(i,))
-        elif act=="trash": db().execute("UPDATE assets SET trashed=1 WHERE id=?",(i,))
-        elif act=="restore": db().execute("UPDATE assets SET trashed=NULL WHERE id=?",(i,))
-        else:
-            if not r["trashed"]: abort(400)
-            if r["path"]: db().execute("UPDATE assets SET trashed=2 WHERE id=?",(i,))
-            else: db().execute("DELETE FROM assets WHERE id=?",(i,))
-    if act=="delete" and not db().execute("SELECT 1 FROM assets WHERE hash=?",(r["hash"],)).fetchone():
-        for p in (f"originals/{r['hash']}.{r['ext']}", f"thumbs/{r['hash']}.jpg", f"previews/{r['hash']}.jpg"):
-            if os.path.exists(f"{DATA}/{p}"): os.remove(f"{DATA}/{p}")
+    with storage_lock:
+        r = own(i)
+        with db():
+            if act=="fav": db().execute("UPDATE assets SET fav=1-fav WHERE id=?",(i,))
+            elif act=="trash": db().execute("UPDATE assets SET trashed=1 WHERE id=?",(i,))
+            elif act=="restore": db().execute("UPDATE assets SET trashed=NULL WHERE id=?",(i,))
+            else:
+                if not r["trashed"]: abort(400)
+                if r["path"]: db().execute("UPDATE assets SET trashed=2 WHERE id=?",(i,))
+                else: db().execute("DELETE FROM assets WHERE id=?",(i,))
+        if act=="delete" and not db().execute("SELECT 1 FROM assets WHERE hash=?",(r["hash"],)).fetchone():
+            root = storage_root()
+            for p in (f"originals/{r['hash']}.{r['ext']}", f"thumbs/{r['hash']}.jpg", f"previews/{r['hash']}.jpg"):
+                path = os.path.join(root, *p.split("/"))
+                if os.path.exists(path): os.remove(path)
     return jsonify(ok=True)
 
 @app.route("/api/albums", methods=["GET","POST"])

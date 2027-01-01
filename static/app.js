@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, updateTimer, dismissedUpdateSha = "", lastLatestSha = "", dragDepth = 0;
+let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, updateTimer, storageTimer, dismissedUpdateSha = "", lastLatestSha = "", dragDepth = 0;
 
 const element = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 const button = (label, action, className = "") => element("button", { type: "button", textContent: label, onclick: action, className });
@@ -377,17 +377,57 @@ async function showFolders(method, path) {
 }
 
 async function loadAdminPanel() {
-  const [settings, result] = await Promise.all([
+  const [settings, result, storage] = await Promise.all([
     api("/api/admin/settings"),
-    api("/api/admin/users")
+    api("/api/admin/users"),
+    api("/api/admin/storage")
   ]);
   $("#signupEnabled").checked = settings.signup_enabled;
+  $("#storageCurrent").textContent = `Current location: ${storage.absolute_path}`;
+  if (!storage.migration.running) {
+    $("#storagePath").value = storage.path === "." ? "" : storage.path;
+  }
+  updateStorageStatus(storage.migration);
   $("#userList").replaceChildren(...result.users.map(user => {
     const row = element("li");
     row.append(element("span", { textContent: user.name }));
     if (user.id === 1) row.append(element("span", { className: "admin-badge", textContent: "Admin" }));
     return row;
   }));
+}
+
+function updateStorageStatus(migration) {
+  const running = migration.running;
+  $("#storagePath").disabled = running;
+  $("#storageApply").disabled = running;
+  if (running) {
+    const destination = migration.target_path ? `/data/${migration.target_path}` : "the selected folder";
+    $("#storageMsg").textContent = `Moving photo files to ${destination} (${migration.copied} of ${migration.total} files verified)…`;
+    clearTimeout(storageTimer);
+    storageTimer = setTimeout(refreshStorageSettings, 1000);
+  } else if (migration.error) {
+    $("#storageMsg").textContent = `Storage was not changed: ${migration.error}`;
+  } else if (migration.warning) {
+    $("#storageMsg").textContent = migration.warning;
+  } else if (migration.stage === "complete") {
+    $("#storageMsg").textContent = "Storage location changed successfully.";
+  } else {
+    $("#storageMsg").textContent = "";
+  }
+}
+
+async function refreshStorageSettings() {
+  if (!$("#adminDlg").open) return;
+  try {
+    const storage = await api("/api/admin/storage");
+    $("#storageCurrent").textContent = `Current location: ${storage.absolute_path}`;
+    if (!storage.migration.running) {
+      $("#storagePath").value = storage.path === "." ? "" : storage.path;
+    }
+    updateStorageStatus(storage.migration);
+  } catch (error) {
+    $("#storageMsg").textContent = error.message;
+  }
 }
 
 $("#login").addEventListener("submit", signIn);
@@ -504,6 +544,21 @@ $("#adminBtn").addEventListener("click", () => {
   loadAdminPanel().catch(error => { $("#adminMsg").textContent = error.message; });
 });
 $("#adminClose").addEventListener("click", () => $("#adminDlg").close());
+$("#adminDlg").addEventListener("close", () => clearTimeout(storageTimer));
+$("#storageForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const submit = $("#storageApply");
+  submit.disabled = true;
+  $("#storageMsg").textContent = "Preparing to move photo storage…";
+  try {
+    await api("/api/admin/storage", options({ path: $("#storagePath").value.trim() }, "PATCH"));
+    await refreshStorageSettings();
+  } catch (error) {
+    $("#storageMsg").textContent = error.message;
+  } finally {
+    if (!$("#storagePath").disabled) submit.disabled = false;
+  }
+});
 $("#signupEnabled").addEventListener("change", async event => {
   const toggle = event.currentTarget;
   const enabled = toggle.checked;
