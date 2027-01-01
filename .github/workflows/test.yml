@@ -29,8 +29,8 @@ jobs:
         run: |
           data_dir="$(mktemp -d)"
           library_dir="$(mktemp -d)"
-          sudo chown 0:0 "$data_dir"
           chmod 755 "$data_dir"
+          sudo chown 0:0 "$data_dir"
           trap 'docker compose logs shoebox || true; docker compose down --remove-orphans || true; rm -rf "$data_dir" "$library_dir"' EXIT
           export SHOEBOX_DATA_DIR="$data_dir"
           export SHOEBOX_LIBRARY_DIR="$library_dir"
