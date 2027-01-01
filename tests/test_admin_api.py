@@ -1,5 +1,6 @@
 import os
 import json
+import io
 import sqlite3
 import tempfile
 import unittest
@@ -37,7 +38,7 @@ class AdminApiTests(unittest.TestCase):
         shoebox.update_cache.update(checked_at=0, sha=None, url=None)
         with closing(sqlite3.connect(os.path.join(shoebox.DATA, "library.db"))) as connection:
             with connection:
-                for table in ("album_assets", "assets", "albums", "folders", "users"):
+                for table in ("album_assets", "assets", "albums", "folders", "rate_limits", "users"):
                     connection.execute(f"DELETE FROM {table}")
                 connection.execute("UPDATE settings SET value='0' WHERE key='signup_enabled'")
         self.client = shoebox.app.test_client()
@@ -134,7 +135,9 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(self.create_owner().status_code, 200)
         latest_sha = "a" * 40
         response = MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps({"sha": latest_sha}).encode()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "workflow_runs": [{"head_sha": latest_sha}]
+        }).encode()
         with patch("app.urllib.request.urlopen", return_value=response) as urlopen:
             current = self.client.get("/api/update")
             cached = self.client.get("/api/update")
@@ -143,7 +146,9 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(urlopen.call_count, 1)
 
         newer = MagicMock()
-        newer.__enter__.return_value.read.return_value = json.dumps({"sha": "b" * 40}).encode()
+        newer.__enter__.return_value.read.return_value = json.dumps({
+            "workflow_runs": [{"head_sha": "b" * 40}]
+        }).encode()
         with patch("app.urllib.request.urlopen", return_value=newer):
             update = self.client.get("/api/update?force=1")
         self.assertTrue(update.get_json()["update_available"])
@@ -154,7 +159,90 @@ class AdminApiTests(unittest.TestCase):
         with patch("app.urllib.request.urlopen", side_effect=URLError("offline")):
             response = self.client.get("/api/update")
         self.assertEqual(response.status_code, 502)
-        self.assertIn("internet connection", response.get_json()["error"])
+        self.assertIn("internet access", response.get_json()["error"])
+
+    def test_api_security_headers_and_cross_origin_posts(self):
+        response = self.client.get("/healthz")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+        rejected = self.client.post("/api/login", json={
+            "name": "owner",
+            "password": "owner-password",
+        }, headers={**self.headers, "Origin": "https://attacker.example"})
+        self.assertEqual(rejected.status_code, 403)
+
+    def test_favicon_is_the_provided_png_asset(self):
+        response = self.client.get("/static/favicon.png")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/png")
+        self.assertGreater(len(response.data), 0)
+        response.close()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions are not available")
+    def test_database_and_signing_key_permissions_are_private(self):
+        database = os.path.join(shoebox.DATA, "library.db")
+        secret = os.path.join(shoebox.DATA, "secret.key")
+        self.assertEqual(os.stat(shoebox.DATA).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(database).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(secret).st_mode & 0o777, 0o600)
+
+    def test_login_rate_limit_is_persistent_and_returns_retry_after(self):
+        with shoebox.app.test_request_context("/", environ_base={"REMOTE_ADDR": "198.51.100.40"}):
+            for _ in range(20):
+                self.assertIsNone(shoebox.reserve_rate_limit("auth:login", 20, 900))
+            retry_after = shoebox.reserve_rate_limit("auth:login", 20, 900)
+        self.assertIsNotNone(retry_after)
+        self.assertGreater(retry_after, 0)
+        limited_client = shoebox.app.test_client()
+        limited_client.environ_base["REMOTE_ADDR"] = "198.51.100.40"
+        response = limited_client.post("/api/login", json={
+            "name": "owner",
+            "password": "owner-password",
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 429)
+        self.assertGreater(int(response.headers["Retry-After"]), 0)
+
+    def test_password_change_invalidates_other_sessions(self):
+        self.assertEqual(self.create_owner().status_code, 200)
+        second_session = shoebox.app.test_client()
+        self.assertEqual(second_session.post("/api/login", json={
+            "name": "owner",
+            "password": "owner-password",
+        }, headers=self.headers).status_code, 200)
+
+        response = self.client.post("/api/password", json={
+            "current": "owner-password",
+            "new": "another-password",
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get("/api/me").status_code, 200)
+        self.assertEqual(second_session.get("/api/me").status_code, 401)
+
+    def test_upload_sanitizes_filename_and_rejects_invalid_image(self):
+        from PIL import Image
+
+        self.assertEqual(self.create_owner().status_code, 200)
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (2, 2), "green").save(image_bytes, format="PNG")
+        image_bytes.seek(0)
+        upload = self.client.post("/api/upload", data={
+            "file": (image_bytes, "../../unsafe.png"),
+            "modified": "1700000000000",
+        }, headers=self.headers, content_type="multipart/form-data")
+        self.assertEqual(upload.status_code, 200)
+        with closing(sqlite3.connect(os.path.join(shoebox.DATA, "library.db"))) as connection:
+            name = connection.execute("SELECT name FROM assets").fetchone()[0]
+        self.assertEqual(name, "unsafe.png")
+
+        invalid = self.client.post("/api/upload", data={
+            "file": (io.BytesIO(b"not an image"), "invalid.png"),
+            "modified": "1700000000000",
+        }, headers=self.headers, content_type="multipart/form-data")
+        self.assertEqual(invalid.status_code, 400)
 
 
 if __name__ == "__main__":

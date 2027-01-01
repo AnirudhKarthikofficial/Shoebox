@@ -2,21 +2,29 @@ name: shoebox
 services:
   shoebox:
     image: ghcr.io/anirudhkarthikofficial/shoebox:latest
-    container_name: shoebox
-    ports: ["8095:8000"]
+    ports: ["${SHOEBOX_BIND:-127.0.0.1}:${SHOEBOX_PORT:-8095}:8000"]
+    user: "${SHOEBOX_UID:-10001}:${SHOEBOX_GID:-10001}"
     environment:
       DATA_DIR: /data
       ALLOW_SIGNUP: "0"   # initial default; manage sign-up in the Admin panel
-      SESSION_COOKIE_SECURE: "0" # set to "1" behind HTTPS
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-0}" # set to "1" behind HTTPS
+      TRUSTED_PROXY_HOPS: "${TRUSTED_PROXY_HOPS:-0}"
+      TRUSTED_HOSTS: "${TRUSTED_HOSTS:-}"
+      UPLOAD_LIMIT_MB: "${UPLOAD_LIMIT_MB:-512}"
+      MAX_IMAGE_PIXELS: "${MAX_IMAGE_PIXELS:-60000000}"
     volumes:
-      - /DATA/AppData/shoebox:/data
-      - /DATA/Gallery:/library:ro
+      - "${SHOEBOX_DATA_DIR:-./data}:/data"
+      - "${SHOEBOX_LIBRARY_DIR:-./library}:/library:ro"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
-x-casaos:
-  architectures: [amd64, arm64]
-  main: shoebox
-  port_map: "8095"
-  scheme: http
-  index: /
-  title:
-    en_us: Shoebox
