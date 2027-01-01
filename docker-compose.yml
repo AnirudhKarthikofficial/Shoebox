@@ -6,7 +6,8 @@ services:
     ports: ["8095:8000"]
     environment:
       DATA_DIR: /data
-      ALLOW_SIGNUP: "0"   # set to "1" to let others register
+      ALLOW_SIGNUP: "0"   # initial default; manage sign-up in the Admin panel
+      SESSION_COOKIE_SECURE: "0" # set to "1" behind HTTPS
     volumes:
       - /DATA/AppData/shoebox:/data
       - /DATA/Gallery:/library:ro

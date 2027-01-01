@@ -1,0 +1,503 @@
+const $ = selector => document.querySelector(selector);
+let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, slideshow, searchTimer, scanTimer, dragDepth = 0;
+
+const element = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+const button = (label, action, className = "") => element("button", { type: "button", textContent: label, onclick: action, className });
+const options = (body, method = "POST") => ({
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body || {})
+});
+
+async function api(url, request = {}) {
+  const response = await fetch(url, {
+    ...request,
+    headers: { "X-Shoebox": "1", ...request.headers }
+  });
+  const contentType = response.headers.get("Content-Type") || "";
+  const result = contentType.includes("application/json") ? await response.json() : {};
+  if (response.status === 401 && !url.includes("/login")) showAuth();
+  if (!response.ok) {
+    const error = new Error(result.error || `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+const post = (url, body) => api(url, options(body));
+const isVideo = asset => ["mp4", "mov", "webm", "m4v"].includes(asset.ext);
+
+function showAuth() {
+  $("#app").hidden = true;
+  $("#auth").hidden = false;
+  document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+  clearInterval(slideshow);
+  clearTimeout(scanTimer);
+}
+
+function setAuthMode(mode) {
+  if (mode === "register" && !canCreateAccount) return;
+  authMode = mode;
+  const registering = mode === "register";
+  $("#authMode").textContent = registering ? "START YOUR LIBRARY" : "WELCOME BACK";
+  $("#authTitle").textContent = registering ? "A home for your photos." : "Come on in.";
+  $("#authHint").textContent = registering
+    ? "Create an account to start your private photo library."
+    : canCreateAccount ? "Sign in to pick up where your memories left off."
+      : "Ask your library admin to add an account for you.";
+  $("#password").autocomplete = registering ? "new-password" : "current-password";
+  $("#password").minLength = registering ? 8 : 0;
+  $("#submitAuth").textContent = registering ? "Create account" : "Sign in";
+  $("#switchPrompt").textContent = registering ? "Already have an account?" : "New to Shoebox?";
+  $("#reg").textContent = registering ? "Sign in" : "Create an account";
+  $("#err").hidden = true;
+}
+
+async function refreshAuthOptions() {
+  const options = await api("/api/auth-options");
+  canCreateAccount = options.first_account || options.signup_enabled;
+  $("#authSwitch").hidden = !canCreateAccount;
+  if (!canCreateAccount && authMode === "register") setAuthMode("login");
+  if (authMode === "login") {
+    $("#authHint").textContent = canCreateAccount
+      ? "Sign in to pick up where your memories left off."
+      : "Ask your library admin to add an account for you.";
+  }
+}
+
+function setPageHeading() {
+  const selectedAlbum = $("#albums").selectedOptions[0];
+  const title = view === "fav" ? "Favorites" : view === "trash" ? "Recently deleted"
+    : selectedAlbum && selectedAlbum.value ? selectedAlbum.textContent : "All photos";
+  $("#pageTitle").textContent = title;
+}
+
+async function load() {
+  const selectedAlbum = $("#albums").value;
+  const query = new URLSearchParams({ view, album: selectedAlbum, q: $("#q").value });
+  const [assets, albumList, user] = await Promise.all([
+    api(`/api/assets?${query}`),
+    api("/api/albums"),
+    api("/api/me")
+  ]);
+  list = assets;
+  albums = albumList;
+  $("#albums").replaceChildren(new Option("All albums", ""), ...albums.map(album => new Option(album.name, album.id)));
+  $("#albums").value = selectedAlbum;
+  $("#auth").hidden = true;
+  $("#app").hidden = false;
+  $("#adminBtn").hidden = !user.is_admin;
+  document.querySelectorAll("[data-v]").forEach(item => item.classList.toggle("on", item.dataset.v === view));
+  setPageHeading();
+  render();
+}
+
+function render() {
+  const main = $("#main");
+  main.replaceChildren();
+  let month = "";
+  let grid;
+
+  list.forEach((asset, index) => {
+    const date = new Date(asset.taken);
+    const heading = Number.isNaN(date.getTime()) ? "Undated" : date.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    if (heading !== month) {
+      month = heading;
+      grid = element("div", { className: "grid" });
+      main.append(element("h2", { textContent: month }), grid);
+    }
+
+    const tile = button("", () => open(index), `tile${isVideo(asset) ? " video-tile" : ""}`);
+    tile.setAttribute("aria-label", `${isVideo(asset) ? "Play video" : "View photo"}: ${asset.name}`);
+    if (isVideo(asset)) {
+      const label = element("span");
+      label.append(element("b", { textContent: "▶" }), element("span", { textContent: asset.name }));
+      tile.append(label);
+    } else {
+      tile.append(element("img", { src: `/file/thumb/${asset.id}`, alt: "", loading: "lazy" }));
+    }
+    grid.append(tile);
+  });
+
+  if (!list.length) {
+    const empty = element("div", { className: "empty-state" });
+    const icon = element("div", { className: "empty-mark", textContent: view === "fav" ? "♡" : view === "trash" ? "⌑" : "✧" });
+    const title = view === "fav" ? "Your favorites will feel right at home."
+      : view === "trash" ? "Nothing in recently deleted."
+        : "A little space for your memories.";
+    const description = view === "trash" ? "Photos you move here will stay available to restore for as long as you need."
+      : view === "fav" ? "Tap the heart on any photo to keep it close."
+        : "Add photos from your device, or connect a folder on your server.";
+    empty.append(icon, element("h2", { textContent: title }), element("p", { textContent: description }));
+    if (!view) empty.append(button("Add your first photos", () => $("#files").click(), "button button-primary"));
+    main.append(empty);
+  }
+}
+
+function albumSelect(onChange) {
+  const select = element("select", { "aria-label": "Add photo to album" });
+  select.append(new Option("Add to album", ""), ...albums.map(album => new Option(album.name, album.id)));
+  select.onchange = () => {
+    if (select.value) onChange(select.value);
+  };
+  return select;
+}
+
+function open(index) {
+  if (index < 0 || index >= list.length) return;
+  current = index;
+  const asset = list[index];
+  $("#media").replaceChildren(isVideo(asset)
+    ? element("video", { src: `/file/original/${asset.id}`, controls: true, autoplay: true })
+    : element("img", { src: `/file/preview/${asset.id}`, alt: asset.name }));
+
+  const act = async action => {
+    if (action === "delete" && !confirm("Delete this item permanently? This cannot be undone.")) return;
+    try {
+      await post(`/api/assets/${asset.id}/${action}`);
+      $("#dlg").close();
+      await load();
+    } catch (error) {
+      $("#status").textContent = error.message;
+    }
+  };
+  const addToAlbum = async album => {
+    try {
+      await post(`/api/albums/${album}/add/${asset.id}`);
+      $("#status").textContent = "Added to album.";
+      await load();
+    } catch (error) {
+      $("#status").textContent = error.message;
+    }
+  };
+  const controls = [
+    button("Previous", () => open(current - 1)),
+    button("Next", () => open(current + 1))
+  ];
+  if (view === "trash") {
+    controls.push(button("Restore", () => act("restore")), button("Delete forever", () => act("delete")));
+  } else {
+    controls.push(button(asset.fav ? "Remove favorite" : "Add favorite", () => act("fav")));
+    if (albums.length) controls.push(albumSelect(addToAlbum));
+    controls.push(button("Move to recently deleted", () => act("trash")));
+  }
+  const download = button("Download", () => {
+    const link = element("a", { href: `/file/original/${asset.id}?dl=1`, download: asset.name });
+    link.click();
+  });
+  controls.push(download, button("Close", () => $("#dlg").close()));
+  $("#bar").replaceChildren(...controls);
+  if (!$("#dlg").open) $("#dlg").showModal();
+}
+
+async function upload(files) {
+  if (!files.length) return;
+  let completed = 0;
+  const failures = [];
+  for (const file of files) {
+    $("#status").textContent = `Adding ${completed + failures.length + 1} of ${files.length}: ${file.name}`;
+    const form = new FormData();
+    form.append("file", file);
+    form.append("modified", file.lastModified);
+    try {
+      await api("/api/upload", { method: "POST", body: form });
+      completed += 1;
+    } catch (error) {
+      failures.push(`${file.name}: ${error.message}`);
+      if (error.status === 401) break;
+    }
+  }
+  $("#files").value = "";
+  $("#status").textContent = failures.length
+    ? `${completed} added; ${failures.length} could not be added. ${failures[0]}`
+    : `${completed} ${completed === 1 ? "item" : "items"} added to your library.`;
+  try {
+    await load();
+  } catch (error) {
+    if (error.status !== 401) $("#status").textContent = error.message;
+  }
+}
+
+async function signIn(event) {
+  event.preventDefault();
+  const submit = $("#submitAuth");
+  submit.disabled = true;
+  $("#err").hidden = true;
+  try {
+    await post(`/api/${authMode}`, Object.fromEntries(new FormData($("#login"))));
+    $("#login").reset();
+    if (authMode === "register") {
+      $("#auth").hidden = true;
+      $("#setupMsg").textContent = "";
+      $("#setupForm").hidden = false;
+      $("#setupSkip").textContent = "I’ll add photos later";
+      $("#setup").showModal();
+    } else {
+      await load();
+    }
+  } catch (error) {
+    $("#err").textContent = error.message;
+    $("#err").hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+function finishSetup() {
+  $("#setup").close();
+  load().catch(error => {
+    if (error.status !== 401) $("#status").textContent = error.message;
+  });
+}
+
+async function showFolders(method, path) {
+  try {
+    let result = await api("/api/folders", method ? options({ path }, method) : {});
+    if (method === "POST") {
+      await post("/api/scan");
+      result = await api("/api/folders");
+    }
+    $("#froot").textContent = `Choose folders inside ${result.root}. They are scanned read-only.`;
+    $("#flist").replaceChildren(...result.folders.map(folder => {
+      const row = element("li", { textContent: folder });
+      row.append(button("Remove", () => {
+        if (confirm("Stop scanning this folder? Photos already in your library will not be deleted.")) {
+          showFolders("DELETE", folder.slice(result.root.length));
+        }
+      }));
+      return row;
+    }));
+    const scan = result.scan;
+    $("#fmsg").textContent = scan.running
+      ? `Scanning folders — ${scan.added} new items found.`
+      : `${scan.added} added and ${scan.failed} could not be read in the last scan.`;
+    if (scan.running) scanTimer = setTimeout(() => showFolders(), 2000);
+    else if (scan.added) load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; });
+  } catch (error) {
+    $("#fmsg").textContent = error.message;
+  }
+}
+
+async function loadAdminPanel() {
+  const [settings, result] = await Promise.all([
+    api("/api/admin/settings"),
+    api("/api/admin/users")
+  ]);
+  $("#signupEnabled").checked = settings.signup_enabled;
+  $("#userList").replaceChildren(...result.users.map(user => {
+    const row = element("li");
+    row.append(element("span", { textContent: user.name }));
+    if (user.id === 1) row.append(element("span", { className: "admin-badge", textContent: "Admin" }));
+    return row;
+  }));
+}
+
+$("#login").addEventListener("submit", signIn);
+$("#reg").addEventListener("click", () => setAuthMode(authMode === "login" ? "register" : "login"));
+$("#setupSkip").addEventListener("click", finishSetup);
+$("#setup").addEventListener("cancel", event => event.preventDefault());
+$("#setupForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const path = $("#setupPath").value.trim();
+  if (!path) return;
+  const submit = $("#setupForm").querySelector("button[type=submit]");
+  submit.disabled = true;
+  $("#setupMsg").textContent = "Connecting your folder…";
+  try {
+    await api("/api/folders", options({ path }));
+    await post("/api/scan");
+    $("#setupMsg").textContent = "Folder connected. Shoebox has started scanning it.";
+    $("#setupForm").hidden = true;
+    $("#setupSkip").textContent = "Open my library";
+  } catch (error) {
+    $("#setupMsg").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+document.querySelectorAll("[data-v]").forEach(item => item.addEventListener("click", () => {
+  view = item.dataset.v;
+  load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; });
+}));
+$("#albums").addEventListener("change", () => load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; }));
+$("#q").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; }), 220);
+});
+$("#newAl").addEventListener("click", async () => {
+  const name = prompt("Choose a name for your album.");
+  if (!name || !name.trim()) return;
+  try {
+    await post("/api/albums", { name: name.trim() });
+    await load();
+  } catch (error) {
+    $("#status").textContent = error.message;
+  }
+});
+$("#out").addEventListener("click", async () => {
+  try {
+    await post("/api/logout");
+    showAuth();
+    setAuthMode("login");
+    refreshAuthOptions().catch(error => {
+      $("#err").textContent = error.message;
+      $("#err").hidden = false;
+    });
+  } catch (error) {
+    $("#status").textContent = error.message;
+  }
+});
+$("#securityBtn").addEventListener("click", () => {
+  $("#passwordMsg").textContent = "";
+  $("#passwordForm").reset();
+  $("#accountDlg").showModal();
+});
+$("#securityClose").addEventListener("click", () => $("#accountDlg").close());
+$("#passwordForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const fields = Object.fromEntries(new FormData(form));
+  if (fields.new !== $("#confirmPassword").value) {
+    $("#passwordMsg").textContent = "The new passwords do not match.";
+    return;
+  }
+  const submit = form.querySelector("button[type=submit]");
+  submit.disabled = true;
+  $("#passwordMsg").textContent = "";
+  try {
+    await post("/api/password", { current: fields.current, new: fields.new });
+    form.reset();
+    $("#passwordMsg").textContent = "Your password has been updated.";
+  } catch (error) {
+    $("#passwordMsg").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+$("#up").addEventListener("click", () => $("#files").click());
+$("#files").addEventListener("change", event => upload([...event.target.files]));
+$("#fold").addEventListener("click", () => {
+  $("#fdlg").showModal();
+  showFolders();
+});
+$("#adminBtn").addEventListener("click", () => {
+  $("#adminMsg").textContent = "";
+  $("#adminDlg").showModal();
+  loadAdminPanel().catch(error => { $("#adminMsg").textContent = error.message; });
+});
+$("#adminClose").addEventListener("click", () => $("#adminDlg").close());
+$("#signupEnabled").addEventListener("change", async event => {
+  const toggle = event.currentTarget;
+  const enabled = toggle.checked;
+  toggle.disabled = true;
+  $("#adminMsg").textContent = "Saving setting…";
+  try {
+    const result = await api("/api/admin/settings", options({ signup_enabled: enabled }, "PATCH"));
+    toggle.checked = result.signup_enabled;
+    $("#adminMsg").textContent = result.signup_enabled
+      ? "Account creation is enabled."
+      : "Account creation is disabled. Admins can still add users here.";
+    await refreshAuthOptions();
+  } catch (error) {
+    toggle.checked = !enabled;
+    $("#adminMsg").textContent = error.message;
+  } finally {
+    toggle.disabled = false;
+  }
+});
+$("#userForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = $("#addUser");
+  submit.disabled = true;
+  $("#adminMsg").textContent = "";
+  try {
+    const user = await api("/api/admin/users", options(Object.fromEntries(new FormData(form))));
+    form.reset();
+    $("#adminMsg").textContent = `Account for ${user.name} is ready. They can sign in now.`;
+    await loadAdminPanel();
+  } catch (error) {
+    $("#adminMsg").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+$("#fclose").addEventListener("click", () => $("#fdlg").close());
+$("#fdlg").addEventListener("close", () => clearTimeout(scanTimer));
+$("#fadd").addEventListener("submit", event => {
+  event.preventDefault();
+  const path = $("#fpath").value.trim();
+  if (!path) return;
+  showFolders("POST", path);
+  $("#fpath").value = "";
+});
+$("#scan").addEventListener("click", async () => {
+  const scan = $("#scan");
+  scan.disabled = true;
+  try {
+    await post("/api/scan");
+    await showFolders();
+  } catch (error) {
+    $("#fmsg").textContent = error.message;
+  } finally {
+    scan.disabled = false;
+  }
+});
+$("#show").addEventListener("click", () => {
+  if (!list.length) {
+    $("#status").textContent = "Add photos to your library to start a slideshow.";
+    return;
+  }
+  open(0);
+  clearInterval(slideshow);
+  slideshow = setInterval(() => open((current + 1) % list.length), 4500);
+});
+$("#dlg").addEventListener("close", () => {
+  clearInterval(slideshow);
+  $("#media").replaceChildren();
+});
+window.addEventListener("keydown", event => {
+  if (event.key === "/" && !event.ctrlKey && !event.metaKey && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) && !$("#dlg").open && !$("#setup").open && !$("#fdlg").open) {
+    event.preventDefault();
+    $("#q").focus();
+  }
+  if ($("#dlg").open) {
+    if (event.key === "ArrowLeft") open(current - 1);
+    if (event.key === "ArrowRight") open(current + 1);
+  }
+});
+
+window.addEventListener("dragenter", event => {
+  if ($("#app").hidden || !event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  dragDepth += 1;
+  $("#dropOverlay").hidden = false;
+});
+window.addEventListener("dragover", event => {
+  if (!$("#app").hidden && event.dataTransfer.types.includes("Files")) event.preventDefault();
+});
+window.addEventListener("dragleave", event => {
+  if ($("#app").hidden || !event.dataTransfer.types.includes("Files")) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $("#dropOverlay").hidden = true;
+});
+window.addEventListener("drop", event => {
+  if ($("#app").hidden || !event.dataTransfer.files.length) return;
+  event.preventDefault();
+  dragDepth = 0;
+  $("#dropOverlay").hidden = true;
+  upload([...event.dataTransfer.files]);
+});
+
+refreshAuthOptions().catch(error => {
+  $("#err").textContent = error.message;
+  $("#err").hidden = false;
+});
+load().catch(error => {
+  if (error.status !== 401) {
+    $("#err").textContent = error.message;
+    $("#err").hidden = false;
+  }
+});

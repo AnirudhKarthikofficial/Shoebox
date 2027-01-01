@@ -1,75 +1,175 @@
-<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Shoebox</title>
-<link rel="stylesheet" href="/static/style.css">
-<form id="login" hidden><h1>Shoebox</h1><input name="name" placeholder="Username" required>
-<input name="password" type="password" placeholder="Password" required>
-<button>Sign in</button><button type="button" id="reg">Create account</button><p id="err"></p></form>
-<div id="app" hidden><header><h1>Shoebox</h1>
-<button data-v="">Photos</button><button data-v="fav">Favorites</button><button data-v="trash">Trash</button>
-<select id="albums"></select><button id="newAl">New album</button>
-<input id="q" type="search" placeholder="Search name or 2026-07">
-<button id="fold">Folders</button><button id="up">Upload</button><input id="files" type="file" multiple accept="image/*,video/*,.heic" hidden>
-<button id="out">Sign out</button><span id="status" role="status"></span></header><main id="main"></main></div>
-<dialog id="dlg"><div id="media"></div><div id="bar"></div></dialog>
-<dialog id="fdlg"><h2>Library folders</h2><p id="froot"></p><ul id="flist"></ul>
-<form id="fadd"><input id="fpath" placeholder="Folder name, e.g. family/2025" required><button>Add folder</button></form>
-<p id="fmsg" role="status"></p><button id="scan">Scan now</button> <button id="fclose">Close</button></dialog>
-<script>
-const $=s=>document.querySelector(s);let view="",list=[],albums=[],cur=0;
-async function api(u,o={}){o.headers={"X-Shoebox":"1",...o.headers};const r=await fetch(u,o);
- const j=await r.json().catch(()=>({error:"Request failed ("+r.status+")."}));
- if(r.status==401&&!u.includes("login"))showLogin();if(!r.ok)throw Error(j.error);return j}
-const post=(u,b)=>api(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});
-function showLogin(){$("#app").hidden=true;$("#login").hidden=false}
-const isVid=a=>["mp4","mov","webm","m4v"].includes(a.ext);
-function el(t,p={}){return Object.assign(document.createElement(t),p)}
-async function load(){
- const al=$("#albums").value;
- list=await api("/api/assets?"+new URLSearchParams({view,album:al,q:$("#q").value}));
- $("#login").hidden=true;$("#app").hidden=false;
- albums=await api("/api/albums");
- $("#albums").replaceChildren(new Option("All albums",""),...albums.map(a=>new Option(a.name,a.id)));$("#albums").value=al;
- document.querySelectorAll("[data-v]").forEach(b=>b.classList.toggle("on",b.dataset.v==view));
- const main=$("#main");main.replaceChildren();let month="",grid;
- list.forEach((a,i)=>{const m=new Date(a.taken).toLocaleDateString(undefined,{month:"long",year:"numeric"});
-  if(m!=month){month=m;grid=el("div",{className:"grid"});main.append(el("h2",{textContent:m}),grid)}
-  const t=isVid(a)?el("button",{textContent:"▶ "+a.name}):el("img",{src:"/file/thumb/"+a.id,alt:a.name,loading:"lazy",tabIndex:0});
-  t.onclick=()=>open(i);t.onkeydown=e=>{if(e.key=="Enter")open(i)};grid.append(t)});
- if(!list.length)main.append(el("h2",{textContent:"Nothing here yet. Upload photos or drop them on this page."}))}
-function open(i){cur=i;const a=list[i];
- $("#media").replaceChildren(isVid(a)?el("video",{src:"/file/original/"+a.id,controls:true}):el("img",{src:"/file/preview/"+a.id,alt:a.name}));
- const b=(t,f)=>el("button",{textContent:t,onclick:f});
- const act=async n=>{await post(`/api/assets/${a.id}/${n}`);$("#dlg").close();load()};
- const sel=el("select");sel.append(new Option("Add to album",""),...albums.map(x=>new Option(x.name,x.id)));
- sel.onchange=async()=>{if(sel.value){await post(`/api/albums/${sel.value}/add/${a.id}`);sel.value=""}};
- $("#bar").replaceChildren(b("Previous",()=>i&&open(i-1)),b("Next",()=>i<list.length-1&&open(i+1)),
-  ...(view=="trash"?[b("Restore",()=>act("restore")),b("Delete forever",()=>act("delete"))]
-   :[b(a.fav?"Unfavorite":"Favorite",()=>act("fav")),sel,b("Move to trash",()=>act("trash"))]),
-  b("Download",()=>location="/file/original/"+a.id+"?dl=1"),b("Close",()=>$("#dlg").close()));
- if(!$("#dlg").open)$("#dlg").showModal()}
-async function upload(files){let n=0,bad=0;
- for(const f of files){$("#status").textContent=`Uploading ${++n} of ${files.length}`;
-  const d=new FormData();d.append("file",f);d.append("modified",f.lastModified);
-  try{await api("/api/upload",{method:"POST",body:d})}catch{bad++}}
- $("#status").textContent=bad?`${bad} file(s) failed to upload`:"Upload complete";load()}
-async function sign(mode){try{await post("/api/"+mode,Object.fromEntries(new FormData($("#login"))));$("#err").textContent="";load()}
- catch(e){$("#err").textContent=e.message}}
-$("#login").onsubmit=e=>{e.preventDefault();sign("login")};$("#reg").onclick=()=>sign("register");
-$("#up").onclick=()=>$("#files").click();$("#files").onchange=e=>upload([...e.target.files]);
-ondragover=e=>e.preventDefault();ondrop=e=>{e.preventDefault();if(!$("#app").hidden)upload([...e.dataTransfer.files])};
-document.querySelectorAll("[data-v]").forEach(b=>b.onclick=()=>{view=b.dataset.v;load()});
-$("#albums").onchange=load;$("#q").onchange=load;
-$("#newAl").onclick=async()=>{const name=prompt("Album name");if(name){await post("/api/albums",{name});load()}};
-$("#out").onclick=async()=>{await post("/api/logout");showLogin()};
-async function folders(method,path){
- try{const j=await api("/api/folders",method?{method,headers:{"Content-Type":"application/json"},body:JSON.stringify({path})}:{});
-  $("#froot").textContent="Folders inside "+j.root+" on the server.";
-  $("#flist").replaceChildren(...j.folders.map(p=>{const li=el("li",{textContent:p});li.append(el("button",{textContent:"Remove",onclick:()=>folders("DELETE",p.slice(j.root.length))}));return li}));
-  const s=j.scan;$("#fmsg").textContent=s.running?`Scanning, ${s.added} added`:`${s.added} added, ${s.failed} failed in the last scan`;
-  if(s.running)setTimeout(folders,2000);else if(s.added)load()}
- catch(e){$("#fmsg").textContent=e.message}}
-$("#fold").onclick=()=>{$("#fdlg").showModal();folders()};
-$("#fadd").onsubmit=e=>{e.preventDefault();folders("POST",$("#fpath").value);$("#fpath").value=""};
-$("#scan").onclick=async()=>{await post("/api/scan");folders()};$("#fclose").onclick=()=>$("#fdlg").close();
-load().catch(showLogin);
-</script>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7f5">
+  <meta name="description" content="A private, self-hosted home for your photos and videos.">
+  <title>Shoebox — your photos, at home</title>
+  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <section id="auth" class="auth-layout" aria-labelledby="authTitle">
+    <div class="auth-intro">
+      <a class="brand" href="/" aria-label="Shoebox home">
+        <img src="/static/logo.svg" alt="" width="44" height="44">
+        <span>Shoebox</span>
+      </a>
+      <div class="intro-copy">
+        <p class="eyebrow">A little more room for what matters</p>
+        <h1>Your memories.<br><span>Right where they belong.</span></h1>
+        <p class="intro-description">A calm, personal home for the photos and videos you want to keep close.</p>
+        <ul class="promise-list">
+          <li><span class="promise-icon" aria-hidden="true">01</span><span><strong>Yours to keep</strong><br>Stored on the server you choose.</span></li>
+          <li><span class="promise-icon" aria-hidden="true">02</span><span><strong>Private by default</strong><br>Your library requires an account.</span></li>
+          <li><span class="promise-icon" aria-hidden="true">03</span><span><strong>Easy to find again</strong><br>Browse by date, album, or favorite.</span></li>
+        </ul>
+      </div>
+      <p class="auth-footer">A thoughtful place for the little things.</p>
+    </div>
+
+    <main class="auth-main">
+      <form id="login" class="auth-card" aria-describedby="authHint">
+        <div class="mobile-brand brand">
+          <img src="/static/logo.svg" alt="" width="40" height="40">
+          <span>Shoebox</span>
+        </div>
+        <p class="eyebrow" id="authMode">WELCOME BACK</p>
+        <h2 id="authTitle">Come on in.</h2>
+        <p class="auth-hint" id="authHint">Sign in to pick up where your memories left off.</p>
+        <label for="username">Username</label>
+        <input id="username" name="name" placeholder="Your username" autocomplete="username" maxlength="64" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" placeholder="Your password" autocomplete="current-password" maxlength="1024" required>
+        <p id="err" class="form-error" role="alert" hidden></p>
+        <button id="submitAuth" class="button button-primary" type="submit">Sign in</button>
+        <p id="authSwitch" class="auth-switch" hidden><span id="switchPrompt">New to Shoebox?</span> <button id="reg" class="text-button" type="button">Create an account</button></p>
+        <p class="auth-safe"><span aria-hidden="true">✦</span> Your library is only available after you sign in.</p>
+      </form>
+    </main>
+  </section>
+
+  <section id="app" class="app-shell" hidden>
+    <aside class="sidebar">
+      <a class="brand app-brand" href="/" aria-label="Shoebox home">
+        <img src="/static/logo.svg" alt="" width="40" height="40">
+        <span>Shoebox</span>
+      </a>
+      <p class="nav-label">YOUR LIBRARY</p>
+      <nav class="primary-nav" aria-label="Photo library">
+        <button class="nav-item on" data-v="" type="button"><span class="nav-icon" aria-hidden="true">▦</span>All photos</button>
+        <button class="nav-item" data-v="fav" type="button"><span class="nav-icon" aria-hidden="true">♡</span>Favorites</button>
+        <button class="nav-item" data-v="trash" type="button"><span class="nav-icon" aria-hidden="true">⌑</span>Recently deleted</button>
+      </nav>
+      <div class="sidebar-albums">
+        <div class="sidebar-heading"><span class="nav-label">ALBUMS</span><button id="newAl" class="icon-button" type="button" aria-label="Create an album" title="Create an album">+</button></div>
+        <label class="sr-only" for="albums">Choose an album</label>
+        <select id="albums" aria-label="Choose an album"><option value="">All albums</option></select>
+      </div>
+      <div class="sidebar-bottom">
+        <button id="fold" class="nav-item" type="button"><span class="nav-icon" aria-hidden="true">⌂</span>Library folders</button>
+        <button id="securityBtn" class="nav-item" type="button"><span class="nav-icon" aria-hidden="true">◇</span>Change password</button>
+        <button id="adminBtn" class="nav-item" type="button" hidden><span class="nav-icon" aria-hidden="true">⚙</span>Admin panel</button>
+        <div class="account-chip"><span class="account-avatar" aria-hidden="true">S</span><span><strong>Your Shoebox</strong><small>Private library</small></span></div>
+        <button id="out" class="signout-button" type="button">Sign out</button>
+      </div>
+    </aside>
+
+    <main class="library-main">
+      <header class="topbar">
+        <div class="topbar-copy">
+          <p class="eyebrow">YOUR PERSONAL LIBRARY</p>
+          <h1 id="pageTitle">All photos</h1>
+        </div>
+        <div class="topbar-actions">
+          <label class="search-box"><span aria-hidden="true">⌕</span><span class="sr-only">Search photos</span>
+            <input id="q" type="search" placeholder="Search your library" autocomplete="off">
+            <kbd>/</kbd>
+          </label>
+          <button id="up" class="button button-primary" type="button"><span aria-hidden="true">＋</span> Add photos</button>
+          <input id="files" type="file" multiple accept="image/*,video/*,.heic" hidden>
+        </div>
+      </header>
+      <div id="status" class="status-line" role="status" aria-live="polite"></div>
+      <section id="main" aria-labelledby="pageTitle" aria-live="polite"></section>
+      <footer class="library-footer"><span>Made for the moments worth keeping.</span><button id="show" class="text-button" type="button">Start a slideshow <span aria-hidden="true">→</span></button></footer>
+    </main>
+    <div id="dropOverlay" class="drop-overlay" aria-hidden="true" hidden><div><span aria-hidden="true">＋</span><strong>Drop them here</strong><small>Add photos and videos to your library</small></div></div>
+  </section>
+
+  <dialog id="setup" class="setup-dialog" aria-labelledby="setupTitle">
+    <div class="dialog-mark"><img src="/static/logo.svg" alt="" width="46" height="46"></div>
+    <p class="eyebrow">A QUICK FIRST STEP</p>
+    <h2 id="setupTitle">Make it feel like home.</h2>
+    <p class="dialog-copy">You can add photos any time. If your server already has a photo folder, connect a folder inside <code>/library</code> and Shoebox will index it without moving the originals.</p>
+    <form id="setupForm">
+      <label for="setupPath">Folder inside /library <span class="optional">OPTIONAL</span></label>
+      <div class="input-with-action"><input id="setupPath" name="path" placeholder="For example: family/2025" autocomplete="off" required><button class="button button-primary" type="submit">Connect folder</button></div>
+      <p id="setupMsg" class="dialog-message" role="status"></p>
+    </form>
+    <div class="dialog-actions"><button id="setupSkip" class="button button-quiet" type="button">I’ll add photos later</button></div>
+    <p class="safety-note"><span aria-hidden="true">♧</span> Folders are read-only. Your originals stay where they are.</p>
+  </dialog>
+
+  <dialog id="dlg" class="viewer-dialog" aria-label="Photo viewer">
+    <div id="media" class="viewer-media"></div>
+    <div id="bar" class="viewer-toolbar"></div>
+  </dialog>
+
+  <dialog id="fdlg" class="folders-dialog" aria-labelledby="foldersTitle">
+    <div class="dialog-heading"><div><p class="eyebrow">YOUR SERVER</p><h2 id="foldersTitle">Library folders</h2></div><button id="fclose" class="icon-button" type="button" aria-label="Close folders">×</button></div>
+    <p id="froot" class="dialog-copy"></p>
+    <ul id="flist" class="folder-list"></ul>
+    <form id="fadd" class="folder-form">
+      <label class="sr-only" for="fpath">Folder name inside /library</label>
+      <input id="fpath" placeholder="Folder inside /library" required autocomplete="off">
+      <button class="button button-secondary" type="submit">Add folder</button>
+    </form>
+    <p id="fmsg" class="dialog-message" role="status"></p>
+    <div class="dialog-actions"><button id="scan" class="button button-primary" type="button">Scan folders</button></div>
+    <p class="safety-note"><span aria-hidden="true">♧</span> Folders are read-only. Removing one stops future scans but does not delete photos.</p>
+  </dialog>
+
+  <dialog id="adminDlg" class="admin-dialog" aria-labelledby="adminTitle">
+    <div class="dialog-heading"><div><p class="eyebrow">OWNER CONTROLS</p><h2 id="adminTitle">Admin panel</h2></div><button id="adminClose" class="icon-button" type="button" aria-label="Close admin panel">×</button></div>
+    <p class="dialog-copy">Manage who can sign in to this Shoebox. Each account has its own private photo library.</p>
+    <label class="signup-setting" for="signupEnabled">
+      <span><strong>Allow account creation</strong><small>Anyone who can reach the sign-in page can create an account.</small></span>
+      <input id="signupEnabled" type="checkbox">
+    </label>
+    <p id="adminMsg" class="dialog-message" role="status"></p>
+    <section class="admin-section" aria-labelledby="addUserTitle">
+      <h3 id="addUserTitle">Add a user</h3>
+      <form id="userForm" class="user-form">
+        <label for="newUsername">Username</label>
+        <input id="newUsername" name="name" maxlength="64" autocomplete="off" required>
+        <label for="newPassword">Initial password</label>
+        <input id="newPassword" name="password" type="password" minlength="8" maxlength="1024" autocomplete="new-password" required>
+        <button id="addUser" class="button button-primary" type="submit">Add user</button>
+      </form>
+    </section>
+    <section class="admin-section" aria-labelledby="usersTitle">
+      <h3 id="usersTitle">Users</h3>
+      <ul id="userList" class="user-list"></ul>
+    </section>
+    <p class="safety-note"><span aria-hidden="true">♧</span> Keep account creation off unless you intend to allow self-registration. User libraries are separate.</p>
+  </dialog>
+
+  <dialog id="accountDlg" class="account-dialog" aria-labelledby="accountTitle">
+    <div class="dialog-heading"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2 id="accountTitle">Change password</h2></div><button id="securityClose" class="icon-button" type="button" aria-label="Close password form">×</button></div>
+    <form id="passwordForm" class="password-form">
+      <label for="currentPassword">Current password</label>
+      <input id="currentPassword" name="current" type="password" autocomplete="current-password" required>
+      <label for="newAccountPassword">New password</label>
+      <input id="newAccountPassword" name="new" type="password" minlength="8" maxlength="1024" autocomplete="new-password" required>
+      <label for="confirmPassword">Confirm new password</label>
+      <input id="confirmPassword" type="password" minlength="8" maxlength="1024" autocomplete="new-password" required>
+      <p id="passwordMsg" class="dialog-message" role="status"></p>
+      <button class="button button-primary" type="submit">Update password</button>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

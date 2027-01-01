@@ -16,6 +16,8 @@ app = Flask(__name__)
 kp = f"{DATA}/secret.key"
 if not os.path.exists(kp): open(kp,"w").write(secrets.token_hex(32))
 app.config.update(SECRET_KEY=open(kp).read(), SESSION_COOKIE_SAMESITE="Lax",
+                  SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1",
                   MAX_CONTENT_LENGTH=2*1024**3)
 
 def db():
@@ -29,19 +31,26 @@ def db():
 def close(_):
     if "db" in g: g.db.close()
 
-with sqlite3.connect(f"{DATA}/library.db") as c:
-    c.executescript("""
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, pw TEXT);
-    CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY, user INTEGER, hash TEXT, name TEXT,
-      ext TEXT, taken TEXT, size INTEGER, fav INTEGER DEFAULT 0, trashed INTEGER, UNIQUE(user,hash));
-    CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, user INTEGER, name TEXT);
-    CREATE TABLE IF NOT EXISTS album_assets(album INTEGER REFERENCES albums(id) ON DELETE CASCADE,
-      asset INTEGER REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album,asset));
-    CREATE TABLE IF NOT EXISTS folders(user INTEGER, path TEXT, UNIQUE(user,path));
-    """)
-    if "path" not in [r[1] for r in c.execute("PRAGMA table_info(assets)")]:
-        c.execute("ALTER TABLE assets ADD COLUMN path TEXT")
+connection = sqlite3.connect(f"{DATA}/library.db")
+try:
+    with connection:
+        connection.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, pw TEXT);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY, user INTEGER, hash TEXT, name TEXT,
+          ext TEXT, taken TEXT, size INTEGER, fav INTEGER DEFAULT 0, trashed INTEGER, UNIQUE(user,hash));
+        CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, user INTEGER, name TEXT);
+        CREATE TABLE IF NOT EXISTS album_assets(album INTEGER REFERENCES albums(id) ON DELETE CASCADE,
+          asset INTEGER REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album,asset));
+        CREATE TABLE IF NOT EXISTS folders(user INTEGER, path TEXT, UNIQUE(user,path));
+        """)
+        connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('signup_enabled',?)",
+                           ("1" if os.environ.get("ALLOW_SIGNUP") == "1" else "0",))
+        if "path" not in [r[1] for r in connection.execute("PRAGMA table_info(assets)")]:
+            connection.execute("ALTER TABLE assets ADD COLUMN path TEXT")
+finally:
+    connection.close()
 
 @app.before_request
 def csrf():
@@ -58,19 +67,32 @@ def own(i):
     r = db().execute("SELECT * FROM assets WHERE id=? AND user=?", (i, session["uid"])).fetchone()
     return r or abort(404)
 
+def signup_enabled():
+    row = db().execute("SELECT value FROM settings WHERE key='signup_enabled'").fetchone()
+    return row is not None and row["value"] == "1"
+
 @app.get("/")
 def index(): return send_file("static/index.html")
 
+@app.get("/api/auth-options")
+def auth_options():
+    first_account = not db().execute("SELECT 1 FROM users LIMIT 1").fetchone()
+    return jsonify(first_account=first_account, signup_enabled=signup_enabled())
+
 @app.post("/api/<any(login,register):mode>")
 def login(mode):
-    j = request.get_json()
-    name, pw = j.get("name","").strip().lower(), j.get("password","")
+    j = request.get_json(silent=True)
+    if not isinstance(j, dict): j = {}
+    name, pw = j.get("name"), j.get("password")
+    if not isinstance(name, str) or not isinstance(pw, str):
+        return jsonify(error="Enter a username and password."), 400
+    name = name.strip().lower()
     if mode == "register":
         first = not db().execute("SELECT 1 FROM users").fetchone()
-        if not first and os.environ.get("ALLOW_SIGNUP") != "1":
-            return jsonify(error="Sign-up is closed. Ask the owner to enable it."), 403
-        if not name or len(pw) < 8:
-            return jsonify(error="Enter a username and a password of 8+ characters."), 400
+        if not first and not signup_enabled():
+            return jsonify(error="Account creation is disabled. Ask the library admin to add your user or enable sign-up."), 403
+        if not name or len(name) > 64 or len(pw) < 8 or len(pw) > 1024:
+            return jsonify(error="Use a username of 1-64 characters and a password of 8-1024 characters."), 400
         try:
             with db(): db().execute("INSERT INTO users(name,pw) VALUES(?,?)",(name,generate_password_hash(pw)))
         except sqlite3.IntegrityError: return jsonify(error="That username is taken."), 409
@@ -78,6 +100,72 @@ def login(mode):
     if not u or not check_password_hash(u["pw"], pw):
         time.sleep(1); return jsonify(error="Wrong username or password."), 401
     session.permanent = True; session["uid"] = u["id"]
+    return jsonify(ok=True)
+
+@app.get("/api/me")
+@auth
+def me():
+    user = db().execute("SELECT name FROM users WHERE id=?", (session["uid"],)).fetchone()
+    if not user: abort(401)
+    return jsonify(name=user["name"], is_admin=session["uid"] == 1)
+
+@app.route("/api/admin/users", methods=["GET", "POST"])
+@auth
+def admin_users():
+    if session["uid"] != 1: abort(403)
+    if request.method == "GET":
+        users = db().execute("SELECT id,name FROM users ORDER BY id").fetchall()
+        return jsonify(users=[dict(user) for user in users])
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict): body = {}
+    name, password = body.get("name"), body.get("password")
+    if not isinstance(name, str) or not isinstance(password, str):
+        return jsonify(error="Enter a username and password."), 400
+    name = name.strip().lower()
+    if not name or len(name) > 64 or len(password) < 8 or len(password) > 1024:
+        return jsonify(error="Use a username of 1-64 characters and a password of 8-1024 characters."), 400
+    try:
+        with db():
+            cursor = db().execute("INSERT INTO users(name,pw) VALUES(?,?)",
+                                  (name, generate_password_hash(password)))
+    except sqlite3.IntegrityError:
+        return jsonify(error="That username is already in use."), 409
+    return jsonify(id=cursor.lastrowid, name=name), 201
+
+@app.route("/api/admin/settings", methods=["GET", "PATCH"])
+@auth
+def admin_settings():
+    if session["uid"] != 1: abort(403)
+    if request.method == "PATCH":
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict): body = {}
+        enabled = body.get("signup_enabled")
+        if not isinstance(enabled, bool):
+            return jsonify(error="signup_enabled must be true or false."), 400
+        with db():
+            db().execute("UPDATE settings SET value=? WHERE key='signup_enabled'",
+                         ("1" if enabled else "0",))
+    return jsonify(signup_enabled=signup_enabled())
+
+@app.post("/api/password")
+@auth
+def change_password():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict): body = {}
+    current, new = body.get("current"), body.get("new")
+    if not isinstance(current, str) or not isinstance(new, str):
+        return jsonify(error="Enter your current and new password."), 400
+    if len(new) < 8 or len(new) > 1024:
+        return jsonify(error="Your new password must be 8-1024 characters."), 400
+    if current == new:
+        return jsonify(error="Choose a different password."), 400
+    user = db().execute("SELECT pw FROM users WHERE id=?", (session["uid"],)).fetchone()
+    if not user or not check_password_hash(user["pw"], current):
+        return jsonify(error="Current password is incorrect."), 400
+    with db():
+        db().execute("UPDATE users SET pw=? WHERE id=?",
+                     (generate_password_hash(new), session["uid"]))
     return jsonify(ok=True)
 
 @app.post("/api/logout")
