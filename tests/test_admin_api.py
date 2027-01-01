@@ -1,15 +1,19 @@
 import os
+import json
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from unittest.mock import MagicMock, patch
+from urllib.error import URLError
 
 
 _data_dir = tempfile.TemporaryDirectory()
-_original_env = {key: os.environ.get(key) for key in ("DATA_DIR", "LIBRARY_DIR", "ALLOW_SIGNUP")}
+_original_env = {key: os.environ.get(key) for key in ("DATA_DIR", "LIBRARY_DIR", "ALLOW_SIGNUP", "APP_VERSION")}
 os.environ["DATA_DIR"] = os.path.join(_data_dir.name, "data")
 os.environ["LIBRARY_DIR"] = os.path.join(_data_dir.name, "library")
 os.environ["ALLOW_SIGNUP"] = "0"
+os.environ["APP_VERSION"] = "a" * 40
 import app as shoebox
 for _key, _value in _original_env.items():
     if _value is None:
@@ -30,6 +34,7 @@ class AdminApiTests(unittest.TestCase):
         _data_dir.cleanup()
 
     def setUp(self):
+        shoebox.update_cache.update(checked_at=0, sha=None, url=None)
         with closing(sqlite3.connect(os.path.join(shoebox.DATA, "library.db"))) as connection:
             with connection:
                 for table in ("album_assets", "assets", "albums", "folders", "users"):
@@ -124,6 +129,32 @@ class AdminApiTests(unittest.TestCase):
             "name": "owner",
             "password": "another-password",
         }, headers=self.headers).status_code, 200)
+
+    def test_update_check_compares_installed_build_to_cached_github_main(self):
+        self.assertEqual(self.create_owner().status_code, 200)
+        latest_sha = "a" * 40
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({"sha": latest_sha}).encode()
+        with patch("app.urllib.request.urlopen", return_value=response) as urlopen:
+            current = self.client.get("/api/update")
+            cached = self.client.get("/api/update")
+        self.assertFalse(current.get_json()["update_available"])
+        self.assertFalse(cached.get_json()["update_available"])
+        self.assertEqual(urlopen.call_count, 1)
+
+        newer = MagicMock()
+        newer.__enter__.return_value.read.return_value = json.dumps({"sha": "b" * 40}).encode()
+        with patch("app.urllib.request.urlopen", return_value=newer):
+            update = self.client.get("/api/update?force=1")
+        self.assertTrue(update.get_json()["update_available"])
+        self.assertIn("/commit/" + "b" * 40, update.get_json()["commit_url"])
+
+    def test_update_check_reports_github_connection_errors(self):
+        self.assertEqual(self.create_owner().status_code, 200)
+        with patch("app.urllib.request.urlopen", side_effect=URLError("offline")):
+            response = self.client.get("/api/update")
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("internet connection", response.get_json()["error"])
 
 
 if __name__ == "__main__":

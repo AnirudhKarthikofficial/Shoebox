@@ -54,6 +54,8 @@ body {
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .65; }
+button:not(:disabled) { transition: transform .18s cubic-bezier(.2,.75,.25,1), background-color .18s, border-color .18s, color .18s; }
+button:not(:disabled):active { transform: scale(.97); }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -163,8 +165,20 @@ button:disabled { cursor: wait; opacity: .65; }
 kbd { padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--mute); font-family: inherit; font-size: 10px; line-height: 1.5; }
 .status-line { min-height: 26px; padding-top: 7px; color: var(--mute); font-size: 12px; }
 .status-line:empty { min-height: 10px; padding: 0; }
+.status-line.status-success { color: var(--acc); animation: status-pop .35s both cubic-bezier(.2,.75,.25,1); }
+.status-line.status-success::before { content: "✓ "; font-weight: 750; }
 .upload-progress { height: 4px; overflow: hidden; margin: 2px 0 11px; border-radius: 99px; background: var(--line); }
 .upload-progress span { display: block; width: var(--progress, 0%); height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--acc), #a2d9ba, var(--acc)); background-size: 200% 100%; transition: width .18s ease-out; animation: progress-shimmer 1.8s linear infinite; }
+.update-banner { display: flex; align-items: center; gap: 11px; margin: 1px 0 10px; padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--acc), var(--line) 55%); border-radius: 11px; background: color-mix(in srgb, var(--acc), var(--panel) 94%); animation: update-arrive .55s both cubic-bezier(.2,.75,.25,1); }
+.update-banner.is-error { border-color: color-mix(in srgb, #ba634d, var(--line) 45%); background: color-mix(in srgb, #ba634d, var(--panel) 95%); }
+.update-indicator { position: relative; flex: 0 0 auto; width: 9px; height: 9px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 0 color-mix(in srgb, var(--acc), transparent 65%); animation: update-pulse 2s infinite; }
+.update-banner.is-error .update-indicator { background: #ba634d; box-shadow: none; animation: none; }
+.update-banner p { flex: 1; margin: 0; font-size: 12px; font-weight: 580; }
+.update-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.update-action { padding: 5px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--acc); font-size: 11px; font-weight: 700; }
+.update-action:hover { background: color-mix(in srgb, var(--acc), transparent 90%); }
+.update-dismiss { width: 27px; height: 27px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--mute); font-size: 19px; line-height: 1; }
+.update-dismiss:hover { background: var(--panel); color: var(--fg); }
 #main { min-height: 62vh; }
 #main h2 { margin: 19px 0 10px; color: var(--mute); font-size: 11px; font-weight: 650; letter-spacing: .02em; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 10px; }
@@ -175,7 +189,7 @@ kbd { padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; color
 .video-tile span { display: grid; gap: 8px; place-items: center; }
 .video-tile b { display: grid; width: 38px; height: 38px; place-items: center; border-radius: 50%; background: var(--panel); color: var(--acc); font-size: 15px; box-shadow: 0 3px 12px rgb(0 0 0 / 9%); }
 .empty-state { display: grid; min-height: 53vh; place-content: center; justify-items: center; padding: 32px; text-align: center; }
-.empty-mark { display: grid; width: 68px; height: 68px; place-items: center; margin-bottom: 15px; border: 1px solid var(--line); border-radius: 22px; background: var(--panel); color: var(--acc); font-size: 29px; }
+.empty-mark { display: grid; width: 68px; height: 68px; place-items: center; margin-bottom: 15px; border: 1px solid var(--line); border-radius: 22px; background: var(--panel); color: var(--acc); font-size: 29px; animation: icon-float 4s ease-in-out infinite; }
 .empty-state h2 { margin: 0 0 7px !important; color: var(--fg) !important; font-size: 18px !important; letter-spacing: -.025em !important; }
 .empty-state p { max-width: 340px; margin: 0 0 18px; color: var(--mute); font-size: 13px; }
 .library-footer { display: flex; justify-content: space-between; gap: 12px; margin-top: 28px; padding: 18px 0 4px; border-top: 1px solid var(--line); color: var(--mute); font-size: 11px; }
@@ -211,6 +225,15 @@ dialog::backdrop { background: rgb(10 21 16 / 58%); backdrop-filter: blur(3px); 
 .viewer-toolbar { display: flex; justify-content: center; gap: 7px; flex-wrap: wrap; margin-top: 12px; }
 .viewer-toolbar button, .viewer-toolbar select { min-height: 36px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 11px; }
 .folders-dialog { width: min(94vw, 520px); }
+.update-dialog { width: min(94vw, 550px); }
+.update-steps { display: grid; gap: 14px; margin: 20px 0; padding: 0; list-style: none; }
+.update-steps li { display: flex; align-items: flex-start; gap: 11px; }
+.update-steps li > span { display: grid; flex: 0 0 auto; width: 27px; height: 27px; place-items: center; border-radius: 9px; background: color-mix(in srgb, var(--acc), transparent 88%); color: var(--acc); font-size: 11px; font-weight: 750; }
+.update-steps p { margin: 1px 0 0; color: var(--mute); font-size: 12px; }
+.update-steps strong { color: var(--fg); font-size: 12px; }
+.update-dialog code { padding: 2px 4px; border-radius: 4px; background: var(--panel-soft); color: var(--fg); font-size: 11px; overflow-wrap: anywhere; }
+.update-commit { display: inline-flex; align-items: center; gap: 5px; color: var(--acc); font-size: 12px; font-weight: 650; text-decoration: none; }
+.update-commit:hover { text-decoration: underline; text-underline-offset: 3px; }
 .dialog-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 17px; }
 .dialog-heading h2 { margin-bottom: 0; }
 .folder-list { display: grid; gap: 7px; max-height: 180px; overflow: auto; margin: 0 0 15px; padding: 0; list-style: none; }
@@ -253,6 +276,10 @@ dialog::backdrop { background: rgb(10 21 16 / 58%); backdrop-filter: blur(3px); 
 @keyframes route-flow { to { stroke-dashoffset: -180; } }
 @keyframes node-pulse { 0%, 100% { opacity: .55; transform: scale(.92); } 50% { opacity: 1; transform: scale(1.12); } }
 @keyframes progress-shimmer { to { background-position: -200% 0; } }
+@keyframes icon-float { 0%, 100% { transform: translateY(0) rotate(-2deg); } 50% { transform: translateY(-7px) rotate(2deg); } }
+@keyframes status-pop { from { opacity: .4; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes update-arrive { from { opacity: 0; transform: translateY(-7px) scale(.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes update-pulse { 70% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--acc), transparent 100%); } 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--acc), transparent 100%); } }
 
 @media (max-width: 940px) {
   .sidebar { width: 215px; padding-inline: 14px; }
@@ -297,6 +324,9 @@ dialog::backdrop { background: rgb(10 21 16 / 58%); backdrop-filter: blur(3px); 
   .search-box { min-width: 0; height: 39px; }
   .topbar-actions .button { min-height: 39px; padding: 8px 10px; font-size: 11px; }
   .topbar-actions .theme-toggle { width: 39px; height: 39px; }
+  .update-banner { align-items: flex-start; flex-wrap: wrap; }
+  .update-banner p { flex-basis: calc(100% - 25px); }
+  .update-actions { margin-left: 20px; }
   .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
   .tile { border-radius: 5px; }
   #main h2 { margin-top: 15px; }

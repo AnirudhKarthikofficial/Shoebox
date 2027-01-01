@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, dragDepth = 0;
+let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, updateTimer, dismissedUpdateSha = "", lastLatestSha = "", dragDepth = 0;
 
 const element = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 const button = (label, action, className = "") => element("button", { type: "button", textContent: label, onclick: action, className });
@@ -59,6 +59,8 @@ function showAuth() {
   $("#auth").hidden = false;
   document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
   clearInterval(slideshow);
+  clearInterval(updateTimer);
+  updateTimer = null;
   clearTimeout(scanTimer);
 }
 
@@ -117,6 +119,42 @@ async function load() {
   document.querySelectorAll("[data-v]").forEach(item => item.classList.toggle("on", item.dataset.v === view));
   setPageHeading();
   render();
+  if (!updateTimer) {
+    checkForUpdates();
+    updateTimer = setInterval(checkForUpdates, 30 * 60 * 1000);
+  }
+}
+
+async function checkForUpdates(force = false) {
+  const banner = $("#updateBanner");
+  try {
+    const result = await api(`/api/update${force ? "?force=1" : ""}`);
+    lastLatestSha = result.latest_sha;
+    banner.classList.remove("is-error");
+    $("#updateRetry").hidden = true;
+    $("#updateDetails").hidden = false;
+    if (!result.update_available || result.latest_sha === dismissedUpdateSha) {
+      banner.hidden = true;
+      return false;
+    }
+    $("#updateText").textContent = result.current_sha
+      ? "A new Shoebox build is available on GitHub."
+      : "Shoebox can’t identify this build. Check GitHub for the latest update.";
+    const commit = new URL(result.commit_url);
+    if (commit.origin === "https://github.com" && commit.pathname.startsWith("/AnirudhKarthikofficial/Shoebox/commit/")) {
+      $("#updateCommit").href = commit.href;
+    }
+    banner.hidden = false;
+    return true;
+  } catch (error) {
+    if (error.status === 401) return null;
+    banner.classList.add("is-error");
+    $("#updateText").textContent = error.message;
+    $("#updateDetails").hidden = true;
+    $("#updateRetry").hidden = false;
+    banner.hidden = false;
+    return null;
+  }
 }
 
 function render() {
@@ -267,6 +305,7 @@ async function upload(files) {
   $("#files").value = "";
   progress.hidden = true;
   progress.style.setProperty("--progress", "0%");
+  $("#status").classList.toggle("status-success", failures.length === 0);
   $("#status").textContent = failures.length
     ? `${completed} added; ${failures.length} could not be added. ${failures[0]}`
     : `${completed} ${completed === 1 ? "item" : "items"} added to your library.`;
@@ -380,6 +419,21 @@ document.querySelectorAll("[data-v]").forEach(item => item.addEventListener("cli
   load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; });
 }));
 $("#albums").addEventListener("change", () => load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; }));
+$("#updateDetails").addEventListener("click", () => $("#updateDlg").showModal());
+$("#updateClose").addEventListener("click", () => $("#updateDlg").close());
+$("#updateRetry").addEventListener("click", () => checkForUpdates(true));
+$("#updateCheck").addEventListener("click", async () => {
+  const updated = await checkForUpdates(true);
+  if (updated === false) {
+    $("#updateDlg").close();
+    $("#status").classList.add("status-success");
+    $("#status").textContent = "Shoebox is up to date.";
+  }
+});
+$("#updateDismiss").addEventListener("click", () => {
+  dismissedUpdateSha = lastLatestSha;
+  $("#updateBanner").hidden = true;
+});
 $("#themeToggle").addEventListener("click", () => {
   const modes = ["system", "light", "dark"];
   applyTheme(modes[(modes.indexOf(themeMode) + 1) % modes.length], true);

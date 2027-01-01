@@ -1,4 +1,5 @@
-import os, threading, sqlite3, hashlib, secrets, time, datetime as dt
+import os, threading, sqlite3, hashlib, secrets, time, datetime as dt, json
+import urllib.error, urllib.request
 from functools import wraps
 from flask import Flask, request, session, jsonify, send_file, abort, g
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -11,6 +12,10 @@ for d in ("originals", "thumbs", "previews"): os.makedirs(f"{DATA}/{d}", exist_o
 IMG = {"jpg","jpeg","png","gif","webp","heic","heif"}
 VID = {"mp4","mov","webm","m4v"}
 LIBRARY = os.path.realpath(os.environ.get("LIBRARY_DIR", "/library"))
+APP_VERSION = os.environ.get("APP_VERSION", "development")
+UPDATE_CHECK_INTERVAL = 15 * 60
+update_cache = {"checked_at": 0, "sha": None, "url": None}
+update_lock = threading.Lock()
 
 app = Flask(__name__)
 kp = f"{DATA}/secret.key"
@@ -108,6 +113,42 @@ def me():
     user = db().execute("SELECT name FROM users WHERE id=?", (session["uid"],)).fetchone()
     if not user: abort(401)
     return jsonify(name=user["name"], is_admin=session["uid"] == 1)
+
+def latest_github_commit(force=False):
+    now = time.time()
+    with update_lock:
+        if not force and update_cache["sha"] and now - update_cache["checked_at"] < UPDATE_CHECK_INTERVAL:
+            return update_cache["sha"], update_cache["url"], update_cache["checked_at"]
+        request = urllib.request.Request(
+            "https://api.github.com/repos/AnirudhKarthikofficial/Shoebox/commits/main",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "Shoebox-update-check"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                commit = json.loads(response.read())
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as error:
+            app.logger.warning("GitHub update check failed: %s", error)
+            raise
+        if not isinstance(commit, dict):
+            raise ValueError("GitHub returned an invalid commit response.")
+        sha = commit.get("sha")
+        if not isinstance(sha, str) or len(sha) != 40 or any(char not in "0123456789abcdef" for char in sha.lower()):
+            raise ValueError("GitHub returned an invalid commit identifier.")
+        update_cache.update(checked_at=now, sha=sha, url=f"https://github.com/AnirudhKarthikofficial/Shoebox/commit/{sha}")
+        return sha, update_cache["url"], now
+
+@app.get("/api/update")
+@auth
+def update_status():
+    try:
+        latest_sha, commit_url, checked_at = latest_github_commit(request.args.get("force") == "1")
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return jsonify(error="Could not check GitHub for updates. Check your server's internet connection and try again."), 502
+    version = APP_VERSION.lower()
+    current_sha = version if len(version) == 40 and all(char in "0123456789abcdef" for char in version) else None
+    return jsonify(current_sha=current_sha, latest_sha=latest_sha,
+                   update_available=current_sha != latest_sha,
+                   commit_url=commit_url, checked_at=int(checked_at))
 
 @app.route("/api/admin/users", methods=["GET", "POST"])
 @auth

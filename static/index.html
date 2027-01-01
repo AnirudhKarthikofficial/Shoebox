@@ -103,6 +103,15 @@
         </div>
       </header>
       <div id="status" class="status-line" role="status" aria-live="polite"></div>
+      <section id="updateBanner" class="update-banner" aria-live="polite" hidden>
+        <span class="update-indicator" aria-hidden="true"></span>
+        <p id="updateText"></p>
+        <div class="update-actions">
+          <button id="updateDetails" class="update-action" type="button">How to update</button>
+          <button id="updateRetry" class="update-action" type="button" hidden>Check again</button>
+          <button id="updateDismiss" class="update-dismiss" type="button" aria-label="Dismiss update notice">×</button>
+        </div>
+      </section>
       <div id="uploadProgress" class="upload-progress" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span></span></div>
       <section id="main" aria-labelledby="pageTitle" aria-live="polite"></section>
       <footer class="library-footer"><span>Made for the moments worth keeping.</span><button id="show" class="text-button" type="button">Start a slideshow <span aria-hidden="true">→</span></button></footer>
@@ -180,6 +189,18 @@
       <p id="passwordMsg" class="dialog-message" role="status"></p>
       <button class="button button-primary" type="submit">Update password</button>
     </form>
+  </dialog>
+
+  <dialog id="updateDlg" class="update-dialog" aria-labelledby="updateTitle">
+    <div class="dialog-heading"><div><p class="eyebrow">A FRESH SHOEBOX BUILD</p><h2 id="updateTitle">An update is ready.</h2></div><button id="updateClose" class="icon-button" type="button" aria-label="Close update instructions">×</button></div>
+    <p class="dialog-copy">Shoebox images are rebuilt when the GitHub project is updated. This notice means the latest build is newer than the one running here. Shoebox does not replace its own container automatically.</p>
+    <ol class="update-steps">
+      <li><span>1</span><p><strong>Keep your photos safe.</strong><br>Back up Shoebox’s <code>/data</code> folder before updating.</p></li>
+      <li><span>2</span><p><strong>Pull and restart the image.</strong><br>With Docker Compose, run <code>docker compose pull shoebox</code> followed by <code>docker compose up -d shoebox</code>. For a standalone Docker container, pull <code>ghcr.io/anirudhkarthikofficial/shoebox:latest</code> and recreate the container with its existing settings and persistent volumes.</p></li>
+      <li><span>3</span><p><strong>Check the new build.</strong><br>Return to Shoebox and use “Check again” to confirm it’s current.</p></li>
+    </ol>
+    <div class="update-dialog-actions"><button id="updateCheck" class="button button-secondary" type="button">Check again</button></div>
+    <a id="updateCommit" class="update-commit" href="https://github.com/AnirudhKarthikofficial/Shoebox/commits/main" target="_blank" rel="noopener noreferrer">View the latest GitHub update <span aria-hidden="true">↗</span></a>
   </dialog>
 
   <script src="/static/app.js" defer></script>
