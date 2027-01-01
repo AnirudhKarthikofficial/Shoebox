@@ -3,10 +3,11 @@ services:
   shoebox:
     image: ghcr.io/anirudhkarthikofficial/shoebox:latest
     ports: ["${SHOEBOX_BIND:-127.0.0.1}:${SHOEBOX_PORT:-8095}:8000"]
-    user: "${SHOEBOX_UID:-10001}:${SHOEBOX_GID:-10001}"
     environment:
       DATA_DIR: /data
       ALLOW_SIGNUP: "0"   # initial default; manage sign-up in the Admin panel
+      SHOEBOX_UID: "${SHOEBOX_UID:-10001}"
+      SHOEBOX_GID: "${SHOEBOX_GID:-10001}"
       SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-0}" # set to "1" behind HTTPS
       TRUSTED_PROXY_HOPS: "${TRUSTED_PROXY_HOPS:-0}"
       TRUSTED_HOSTS: "${TRUSTED_HOSTS:-}"
@@ -20,6 +21,7 @@ services:
     tmpfs:
       - /tmp
     cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]
     security_opt:
       - no-new-privileges:true
     logging:

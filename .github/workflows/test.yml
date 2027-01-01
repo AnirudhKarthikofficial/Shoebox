@@ -1,6 +1,8 @@
 name: test
 on:
   pull_request:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -20,6 +22,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build runtime image
-        run: docker build --build-arg APP_VERSION=ci -t shoebox:ci .
+        run: docker build --build-arg APP_VERSION=ci -t ghcr.io/anirudhkarthikofficial/shoebox:latest .
       - name: Validate Compose configuration
         run: docker compose config --quiet
+      - name: Smoke-test root-owned data volume and privilege drop
+        run: |
+          data_dir="$(mktemp -d)"
+          library_dir="$(mktemp -d)"
+          sudo chown 0:0 "$data_dir"
+          chmod 755 "$data_dir"
+          trap 'docker compose logs shoebox || true; docker compose down --remove-orphans || true; rm -rf "$data_dir" "$library_dir"' EXIT
+          export SHOEBOX_DATA_DIR="$data_dir"
+          export SHOEBOX_LIBRARY_DIR="$library_dir"
+          export SHOEBOX_BIND=127.0.0.1
+          export SHOEBOX_PORT=18095
+          docker compose up -d shoebox
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:18095/healthz; then
+              break
+            fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:18095/healthz
+          app_uid="$(docker compose exec -T shoebox python -c 'import os; print(os.stat("/proc/2").st_uid)')"
+          test "$app_uid" = "10001"

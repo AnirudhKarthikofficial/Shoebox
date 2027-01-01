@@ -4,15 +4,14 @@ Shoebox is a self-hosted photo and video library. It stores uploaded originals i
 
 ## Run with Docker Compose
 
-1. Copy `.env.example` to `.env`. Set `SHOEBOX_DATA_DIR` to a persistent directory and `SHOEBOX_LIBRARY_DIR` to the optional photo folder.
-2. Create the data directory and grant the configured container user access. On Linux, with the example UID/GID:
+1. No environment file is required for the defaults. Optionally copy `.env.example` to `.env` to customize the persistent data directory, photo-library directory, port, or container UID/GID.
+2. Create the data and photo-library directories:
 
    ```sh
    mkdir -p data library
-   sudo chown -R 10001:10001 data
    ```
 
-   Keep the data directory private and backed up; it contains the database, uploaded files, and session-signing key. The image runs as UID/GID `10001` by default; change `SHOEBOX_UID`/`SHOEBOX_GID` to match your host if needed. The photo folder is mounted read-only.
+   Keep the data directory private and backed up; it contains the database, uploaded files, and session-signing key. On first startup, the container prepares the mounted data directory for its configured UID/GID (default `10001:10001`) and then drops root privileges before starting Shoebox. No environment variables or manual ownership changes are required for the defaults. Preparing a pre-existing, large data directory can take time once; change `SHOEBOX_UID`/`SHOEBOX_GID` only if you need a different container identity. The photo folder is mounted read-only.
 3. Start the service:
 
    ```sh
@@ -34,22 +33,19 @@ The published image is `ghcr.io/anirudhkarthikofficial/shoebox:latest`. A basic 
 ```sh
 docker run -d --name shoebox --restart unless-stopped \
   -p 127.0.0.1:8095:8000 \
-  -e DATA_DIR=/data \
-  -e SESSION_COOKIE_SECURE=0 \
   -v "$PWD/data:/data" \
   -v "$PWD/library:/library:ro" \
-  --user "$(id -u):$(id -g)" \
   ghcr.io/anirudhkarthikofficial/shoebox:latest
 ```
 
-Ensure the host's data directory is writable by the UID/GID passed to `--user`; use `10001:10001` if you do not override the image's default user. Keep `/data` on persistent storage. For an HTTPS reverse proxy, set `SESSION_COOKIE_SECURE=1`, configure `TRUSTED_PROXY_HOPS` to match the trusted proxy chain, and set `TRUSTED_HOSTS` to the hostnames served by the proxy. Do not trust forwarding headers from clients that can reach the app directly.
+The image prepares the mounted `/data` directory on first startup and runs the web server as an unprivileged user afterward. Keep `/data` on persistent storage. For an HTTPS reverse proxy, set `SESSION_COOKIE_SECURE=1`, configure `TRUSTED_PROXY_HOPS` to match the trusted proxy chain, and set `TRUSTED_HOSTS` to the hostnames served by the proxy. Do not trust forwarding headers from clients that can reach the app directly.
 
 ## Production deployment checklist
 
 - Terminate TLS at a trusted reverse proxy. Set `SESSION_COOKIE_SECURE=1`; configure proxy hops and host allowlisting accurately.
-- Keep the Shoebox port private behind the proxy. The supplied Compose file binds to loopback and drops Linux capabilities, disables privilege escalation, and makes the container root filesystem read-only.
+- Keep the Shoebox port private behind the proxy. The supplied Compose file binds to loopback, makes the container root filesystem read-only, disables privilege escalation, and grants only the capabilities needed to prepare `/data` and drop root before the app starts.
 - Keep `/data` private and persistent. Back it up consistently, and verify that you can restore both the database and photo files. For a simple filesystem backup, stop Shoebox before copying `/data`, then start it again.
-- When upgrading an existing deployment, point `SHOEBOX_DATA_DIR` at the existing data directory; do not start against an empty directory if you want to keep the current database and uploads. The container now runs as UID/GID `10001` by default. On Linux, stop the old container and grant that UID/GID ownership of the existing data directory before starting the new image (for example, `sudo chown -R 10001:10001 /path/to/shoebox-data`).
+- When upgrading an existing deployment, point `SHOEBOX_DATA_DIR` at the existing data directory; do not start against an empty directory if you want to keep the current database and uploads. The container prepares ownership for its configured UID/GID on first startup and then runs the app without root privileges.
 - Restrict access to the Docker host, its backups, and the optional photo-library mount. Do not expose `/library` as writable.
 - Keep the image and host patched. Direct Python dependencies are pinned; review dependency and image updates before deploying.
 - Configure and monitor your reverse proxy's request-size and rate limits. The app also limits uploads to 512 MB by default, login attempts to 20 per client IP per 15 minutes, and registrations to 5 per client IP per hour. App rate limits are persisted in SQLite; configure the trusted proxy hop count correctly so client IPs cannot be spoofed through forwarding headers.
