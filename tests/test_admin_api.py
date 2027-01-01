@@ -482,10 +482,17 @@ class AdminApiTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(target_root, "originals", f"{image_hash}.png")))
 
     def test_favicon_is_the_provided_png_asset(self):
+        from PIL import Image
+
         response = self.client.get("/static/favicon.png")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, "image/png")
         self.assertGreater(len(response.data), 0)
+        with Image.open(io.BytesIO(response.data)) as icon:
+            icon = icon.convert("RGBA")
+            self.assertEqual(icon.getpixel((0, 0))[3], 0)
+            self.assertEqual(icon.getpixel((icon.width // 2, icon.height // 10))[3], 0)
+            self.assertEqual(icon.getpixel((icon.width // 2, icon.height // 2))[3], 255)
         response.close()
 
     @unittest.skipUnless(os.name == "posix", "POSIX file permissions are not available")
