@@ -31,7 +31,7 @@ jobs:
           library_dir="$(mktemp -d)"
           chmod 755 "$data_dir"
           sudo chown 0:0 "$data_dir"
-          trap 'docker compose logs shoebox || true; docker compose down --remove-orphans || true; rm -rf "$data_dir" "$library_dir"' EXIT
+          trap 'docker compose logs shoebox || true; docker compose down --remove-orphans || true; sudo rm -rf -- "$data_dir"; rm -rf -- "$library_dir"' EXIT
           export SHOEBOX_DATA_DIR="$data_dir"
           export SHOEBOX_LIBRARY_DIR="$library_dir"
           export SHOEBOX_BIND=127.0.0.1
@@ -44,5 +44,5 @@ jobs:
             sleep 2
           done
           curl --fail --silent http://127.0.0.1:18095/healthz
-          app_uid="$(docker compose exec -T shoebox python -c 'import os; print(os.stat("/proc/2").st_uid)')"
+          app_uid="$(docker compose exec -T shoebox python -c 'import os; print(next(str(os.stat("/proc/" + pid).st_uid) for pid in os.listdir("/proc") if pid.isdigit() and b"gunicorn" in open("/proc/" + pid + "/cmdline", "rb").read()))')"
           test "$app_uid" = "10001"

@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 ARG APP_VERSION=development
-ENV APP_VERSION=$APP_VERSION DATA_DIR=/data
+ENV APP_VERSION=$APP_VERSION DATA_DIR=/data HOME=/tmp
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
