@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, slideshow, searchTimer, scanTimer, dragDepth = 0;
+let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, dragDepth = 0;
 
 const element = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 const button = (label, action, className = "") => element("button", { type: "button", textContent: label, onclick: action, className });
@@ -27,6 +27,32 @@ async function api(url, request = {}) {
 
 const post = (url, body) => api(url, options(body));
 const isVideo = asset => ["mp4", "mov", "webm", "m4v"].includes(asset.ext);
+
+function applyTheme(mode, persist = false) {
+  themeMode = ["system", "light", "dark"].includes(mode) ? mode : "system";
+  if (themeMode === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = themeMode;
+  const icon = themeMode === "dark" ? "☾" : themeMode === "light" ? "☀" : "◐";
+  const label = `Theme: ${themeMode[0].toUpperCase()}${themeMode.slice(1)}. Activate to change theme.`;
+  $("#themeIcon").textContent = icon;
+  $("#themeToggle").setAttribute("aria-label", label);
+  $("#themeToggle").title = label;
+  if (persist) {
+    try {
+      localStorage.setItem("shoebox-theme", themeMode);
+    } catch (error) {
+      console.warn("Could not save the theme preference.", error);
+      $("#status").textContent = "Theme changed for this session, but this browser could not save the preference.";
+    }
+  }
+}
+
+try {
+  applyTheme(localStorage.getItem("shoebox-theme") || "system");
+} catch (error) {
+  console.warn("Could not read the saved theme preference.", error);
+  applyTheme("system");
+}
 
 function showAuth() {
   $("#app").hidden = true;
@@ -109,6 +135,7 @@ function render() {
     }
 
     const tile = button("", () => open(index), `tile${isVideo(asset) ? " video-tile" : ""}`);
+    tile.style.setProperty("--tile-index", String(Math.min(index, 18)));
     tile.setAttribute("aria-label", `${isVideo(asset) ? "Play video" : "View photo"}: ${asset.name}`);
     if (isVideo(asset)) {
       const label = element("span");
@@ -195,13 +222,42 @@ async function upload(files) {
   if (!files.length) return;
   let completed = 0;
   const failures = [];
-  for (const file of files) {
-    $("#status").textContent = `Adding ${completed + failures.length + 1} of ${files.length}: ${file.name}`;
+  const progress = $("#uploadProgress");
+  progress.hidden = false;
+  for (const [index, file] of files.entries()) {
+    progress.style.setProperty("--progress", "0%");
+    progress.setAttribute("aria-valuenow", "0");
+    $("#status").textContent = `Adding ${index + 1} of ${files.length}: ${file.name}`;
     const form = new FormData();
     form.append("file", file);
     form.append("modified", file.lastModified);
     try {
-      await api("/api/upload", { method: "POST", body: form });
+      await new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open("POST", "/api/upload");
+        request.setRequestHeader("X-Shoebox", "1");
+        request.responseType = "json";
+        request.upload.addEventListener("progress", event => {
+          if (!event.lengthComputable) return;
+          const percent = Math.round(event.loaded / event.total * 100);
+          progress.style.setProperty("--progress", `${percent}%`);
+          progress.setAttribute("aria-valuenow", String(percent));
+          $("#status").textContent = `Adding ${index + 1} of ${files.length}: ${file.name} (${percent}%)`;
+        });
+        request.addEventListener("load", () => {
+          const result = request.response && typeof request.response === "object" ? request.response : {};
+          if (request.status === 401) showAuth();
+          if (request.status < 200 || request.status >= 300) {
+            const error = new Error(result.error || `Upload failed (${request.status}).`);
+            error.status = request.status;
+            reject(error);
+          } else {
+            resolve(result);
+          }
+        });
+        request.addEventListener("error", () => reject(new Error("Upload failed. Check your connection and retry.")));
+        request.send(form);
+      });
       completed += 1;
     } catch (error) {
       failures.push(`${file.name}: ${error.message}`);
@@ -209,6 +265,8 @@ async function upload(files) {
     }
   }
   $("#files").value = "";
+  progress.hidden = true;
+  progress.style.setProperty("--progress", "0%");
   $("#status").textContent = failures.length
     ? `${completed} added; ${failures.length} could not be added. ${failures[0]}`
     : `${completed} ${completed === 1 ? "item" : "items"} added to your library.`;
@@ -322,6 +380,10 @@ document.querySelectorAll("[data-v]").forEach(item => item.addEventListener("cli
   load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; });
 }));
 $("#albums").addEventListener("change", () => load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; }));
+$("#themeToggle").addEventListener("click", () => {
+  const modes = ["system", "light", "dark"];
+  applyTheme(modes[(modes.indexOf(themeMode) + 1) % modes.length], true);
+});
 $("#q").addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => load().catch(error => { if (error.status !== 401) $("#status").textContent = error.message; }), 220);

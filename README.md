@@ -11,6 +11,7 @@ Use the CasaOS App Store custom install flow to import `docker-compose.yml`, the
 3. Add individual photos and videos with **Add photos**, or organize your library into albums and favorites.
 
 The administrator can add named users from **Admin panel**. Account creation for visitors is off by default and can be enabled there. The setting is stored in the Shoebox database and survives restarts. `ALLOW_SIGNUP=1` only sets the initial value when the setting is first created. Users can change their password from **Change password**.
+The gallery supports system, light, and dark themes, and shows per-file upload progress.
 
 Only the administrator can manage watched library folders. You can add or remove folders later from **Library folders**.
 

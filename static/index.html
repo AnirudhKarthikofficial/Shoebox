@@ -12,6 +12,16 @@
 <body>
   <section id="auth" class="auth-layout" aria-labelledby="authTitle">
     <div class="auth-intro">
+      <svg class="network-art" viewBox="0 0 800 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <path class="network-route route-one" d="M-30 600C90 560 95 380 220 380s135 180 250 150 115-220 240-190 110 150 150 120"/>
+        <path class="network-route route-two" d="M80 90c75 130 180 90 205 220s-55 170 25 255 200 45 260 145 25 135 130 180"/>
+        <path class="network-route route-three" d="M-20 260c150-15 240 70 340 20s175-180 300-105 115 195 220 210"/>
+        <circle class="network-node node-one" cx="220" cy="380" r="7"/>
+        <circle class="network-node node-two" cx="470" cy="530" r="6"/>
+        <circle class="network-node node-three" cx="535" cy="405" r="8"/>
+        <circle class="network-node node-four" cx="290" cy="310" r="5"/>
+        <circle class="network-node node-five" cx="650" cy="710" r="6"/>
+      </svg>
       <a class="brand" href="/" aria-label="Shoebox home">
         <img src="/static/logo.svg" alt="" width="44" height="44">
         <span>Shoebox</span>
@@ -87,11 +97,13 @@
             <input id="q" type="search" placeholder="Search your library" autocomplete="off">
             <kbd>/</kbd>
           </label>
+          <button id="themeToggle" class="theme-toggle" type="button" aria-label="Theme: System" title="Theme: System"><span id="themeIcon" aria-hidden="true">◐</span></button>
           <button id="up" class="button button-primary" type="button"><span aria-hidden="true">＋</span> Add photos</button>
           <input id="files" type="file" multiple accept="image/*,video/*,.heic" hidden>
         </div>
       </header>
       <div id="status" class="status-line" role="status" aria-live="polite"></div>
+      <div id="uploadProgress" class="upload-progress" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span></span></div>
       <section id="main" aria-labelledby="pageTitle" aria-live="polite"></section>
       <footer class="library-footer"><span>Made for the moments worth keeping.</span><button id="show" class="text-button" type="button">Start a slideshow <span aria-hidden="true">→</span></button></footer>
     </main>
