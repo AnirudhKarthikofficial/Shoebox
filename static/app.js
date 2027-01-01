@@ -3,6 +3,35 @@ let view = "", list = [], albums = [], current = 0, authMode = "login", canCreat
 
 const element = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 const button = (label, action, className = "") => element("button", { type: "button", textContent: label, onclick: action, className });
+const viewerPaths = {
+  previous: "m15 18-6-6 6-6",
+  next: "m9 18 6-6-6-6",
+  favorite: "M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z",
+  trash: "M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 5v5m4-5v5",
+  restore: "M3 7v5h5M3.5 12a8.5 8.5 0 1 1 2.4 6",
+  download: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m4-5 5 5 5-5m-5 5V3",
+  close: "m18 6-12 12M6 6l12 12"
+};
+const viewerButton = (label, icon, action, className = "", filled = false) => {
+  const control = button("", action, `viewer-action ${className}`.trim());
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", viewerPaths[icon]);
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.8");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  if (icon === "favorite" && filled) path.setAttribute("fill", "currentColor");
+  svg.append(path);
+  control.append(svg, element("span", { textContent: label }));
+  control.setAttribute("aria-label", label);
+  control.title = label;
+  return control;
+};
 const options = (body, method = "POST") => ({
   method,
   headers: { "Content-Type": "application/json" },
@@ -236,23 +265,40 @@ function open(index) {
       $("#status").textContent = error.message;
     }
   };
-  const controls = [
-    button("Previous", () => open(current - 1)),
-    button("Next", () => open(current + 1))
-  ];
+  const navigation = element("div", { className: "viewer-nav-group" });
+  navigation.setAttribute("role", "group");
+  navigation.setAttribute("aria-label", "Navigate photos");
+  const previous = viewerButton("Previous", "previous", () => open(current - 1), "viewer-action-icon");
+  previous.disabled = index === 0;
+  const next = viewerButton("Next", "next", () => open(current + 1), "viewer-action-icon");
+  next.disabled = index === list.length - 1;
+  navigation.append(previous, next);
+
+  const actions = element("div", { className: "viewer-actions" });
+  actions.setAttribute("role", "group");
+  actions.setAttribute("aria-label", "Photo actions");
   if (view === "trash") {
-    controls.push(button("Restore", () => act("restore")), button("Delete forever", () => act("delete")));
+    actions.append(
+      viewerButton("Restore", "restore", () => act("restore")),
+      viewerButton("Delete forever", "trash", () => act("delete"), "viewer-action-danger")
+    );
   } else {
-    controls.push(button(asset.fav ? "Remove favorite" : "Add favorite", () => act("fav")));
-    if (albums.length) controls.push(albumSelect(addToAlbum));
-    controls.push(button("Move to recently deleted", () => act("trash")));
+    const favorite = viewerButton(asset.fav ? "Remove favorite" : "Add favorite", "favorite", () => act("fav"), "viewer-action-favorite", asset.fav);
+    favorite.setAttribute("aria-pressed", String(Boolean(asset.fav)));
+    actions.append(favorite);
+    if (albums.length) {
+      const select = albumSelect(addToAlbum);
+      select.className = "viewer-album-select";
+      actions.append(select);
+    }
+    actions.append(viewerButton("Move to recently deleted", "trash", () => act("trash"), "viewer-action-danger"));
   }
-  const download = button("Download", () => {
+  actions.append(viewerButton("Download", "download", () => {
     const link = element("a", { href: `/file/original/${asset.id}?dl=1`, download: asset.name });
     link.click();
-  });
-  controls.push(download, button("Close", () => $("#dlg").close()));
-  $("#bar").replaceChildren(...controls);
+  }, "viewer-action-download"));
+  actions.append(viewerButton("Close", "close", () => $("#dlg").close(), "viewer-action-icon viewer-action-close"));
+  $("#bar").replaceChildren(navigation, actions);
   if (!$("#dlg").open) $("#dlg").showModal();
 }
 
