@@ -1,6 +1,7 @@
 import os
 import json
 import io
+import base64
 import sqlite3
 import tempfile
 import time
@@ -40,16 +41,24 @@ class AdminApiTests(unittest.TestCase):
         shoebox.update_cache.update(checked_at=0, sha=None, url=None)
         with closing(sqlite3.connect(os.path.join(shoebox.DATA, "library.db"))) as connection:
             with connection:
-                for table in ("album_assets", "assets", "albums", "folders", "rate_limits", "users"):
+                for table in ("asset_ai", "album_assets", "assets", "albums", "folders", "rate_limits", "users"):
                     connection.execute(f"DELETE FROM {table}")
                 connection.execute("UPDATE settings SET value='0' WHERE key='signup_enabled'")
                 connection.execute("UPDATE settings SET value='.' WHERE key='storage_path'")
+                connection.execute("UPDATE settings SET value='0' WHERE key='ai_enabled'")
+                connection.execute("UPDATE settings SET value='' WHERE key='ai_api_key'")
+                connection.execute("UPDATE settings SET value='https://api.openai.com/v1' WHERE key='ai_base_url'")
+                connection.execute("UPDATE settings SET value='gpt-4o-mini' WHERE key='ai_model'")
         with shoebox.storage_state_lock:
             shoebox.storage_state.update(
                 running=False, stage="idle", path=".", target_path=None,
                 copied=0, total=0, error=None, warning=None,
             )
         shoebox.scan_state.update(running=False, added=0, failed=0)
+        with shoebox.ai_index_lock:
+            shoebox.ai_index_state.update(
+                running=False, user=None, processed=0, total=0, error=None, cancelled=False,
+            )
         self.client = shoebox.app.test_client()
 
     def create_owner(self):
@@ -220,6 +229,122 @@ class AdminApiTests(unittest.TestCase):
         }, headers=self.headers)
         self.assertEqual(response.status_code, 429)
         self.assertGreater(int(response.headers["Retry-After"]), 0)
+
+    def test_cloud_ai_index_requires_consent_and_extends_private_search(self):
+        from PIL import Image
+
+        self.assertEqual(self.create_owner().status_code, 200)
+        self.assertFalse(self.client.get(
+            "/api/ai/status", headers=self.headers
+        ).get_json()["available"])
+        self.assertEqual(self.client.post("/api/ai/index", json={
+            "consent": True,
+        }, headers=self.headers).status_code, 409)
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (4, 3), "orange").save(image_bytes, format="PNG")
+        self.assertEqual(self.client.post("/api/upload", data={
+            "file": (io.BytesIO(image_bytes.getvalue()), "memory.png"),
+        }, headers=self.headers, content_type="multipart/form-data").status_code, 200)
+
+        settings = self.client.patch("/api/admin/ai", json={
+            "enabled": True,
+            "base_url": "https://api.example/v1",
+            "model": "test-model",
+            "api_key": "test-secret-key",
+        }, headers=self.headers)
+        self.assertEqual(settings.status_code, 200)
+        self.assertNotIn("test-secret-key", settings.get_data(as_text=True))
+        self.assertNotIn("api_key", self.client.get(
+            "/api/admin/ai", headers=self.headers
+        ).get_json())
+
+        with patch.object(shoebox, "analyze_image_with_cloud", return_value=(
+            "A fox in a garden", "Garden sign", '["fox","garden"]',
+        )):
+            denied = self.client.post("/api/ai/index", json={}, headers=self.headers)
+            self.assertEqual(denied.status_code, 400)
+            accepted = self.client.post("/api/ai/index", json={
+                "consent": True,
+            }, headers=self.headers)
+            self.assertEqual(accepted.status_code, 202)
+
+            deadline = time.time() + 3
+            status = self.client.get("/api/ai/status", headers=self.headers).get_json()
+            while status["job"]["running"] and time.time() < deadline:
+                time.sleep(0.01)
+                status = self.client.get("/api/ai/status", headers=self.headers).get_json()
+            self.assertFalse(status["job"]["running"])
+            self.assertIsNone(status["job"]["error"])
+            self.assertEqual(status["indexed"], 1)
+            self.assertEqual(len(self.client.get(
+                "/api/assets?q=fox", headers=self.headers
+            ).get_json()), 1)
+
+        self.assertEqual(self.client.post("/api/admin/users", json={
+            "name": "guest", "password": "guest-password",
+        }, headers=self.headers).status_code, 201)
+        guest = shoebox.app.test_client()
+        self.assertEqual(guest.post("/api/login", json={
+            "name": "guest", "password": "guest-password",
+        }, headers=self.headers).status_code, 200)
+        self.assertEqual(guest.get("/api/assets?q=fox").get_json(), [])
+        self.assertEqual(guest.get("/api/admin/ai", headers=self.headers).status_code, 403)
+
+        self.assertEqual(self.client.delete(
+            "/api/ai/consent", headers=self.headers
+        ).status_code, 200)
+        self.assertEqual(self.client.get(
+            "/api/assets?q=fox", headers=self.headers
+        ).get_json(), [])
+
+    def test_cloud_ai_provider_parses_response_and_sends_only_preview(self):
+        preview = b"generated preview bytes"
+        provider_payload = {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "caption": "A fox in a garden",
+                        "ocr_text": "Garden sign",
+                        "tags": ["fox", "garden"],
+                    }),
+                },
+            }],
+        }
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps(provider_payload).encode("utf-8")
+        opener = MagicMock()
+        opener.open.return_value = response
+        config = {
+            "base_url": "https://api.example/v1",
+            "model": "test-model",
+            "api_key": "provider-secret",
+        }
+
+        with patch.object(shoebox.urllib.request, "build_opener", return_value=opener):
+            result = shoebox.analyze_image_with_cloud(preview, config)
+
+        request = opener.open.call_args.args[0]
+        request_payload = json.loads(request.data)
+        image_url = request_payload["messages"][0]["content"][1]["image_url"]["url"]
+        self.assertEqual(result, (
+            "A fox in a garden", "Garden sign", json.dumps(["fox", "garden"]),
+        ))
+        self.assertEqual(request.full_url, "https://api.example/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer provider-secret")
+        self.assertEqual(
+            image_url, f"data:image/jpeg;base64,{base64.b64encode(preview).decode('ascii')}"
+        )
+
+    def test_cloud_ai_base_url_rejects_nonpublic_and_unsafe_targets(self):
+        for url in (
+            "http://api.example/v1",
+            "https://localhost./v1",
+            "https://127.0.0.1/v1",
+            "https://api.example/v1/chat/completions",
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                shoebox.normalize_ai_base_url(url)
 
     def test_album_media_lifecycle_and_user_isolation(self):
         from PIL import Image

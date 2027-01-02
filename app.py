@@ -1,4 +1,4 @@
-import os, threading, sqlite3, hashlib, secrets, time, datetime as dt, json, warnings, shutil
+import os, threading, sqlite3, hashlib, secrets, time, datetime as dt, json, warnings, shutil, base64, ipaddress
 import urllib.error, urllib.request
 from functools import wraps
 from urllib.parse import urlsplit
@@ -33,8 +33,11 @@ update_lock = threading.Lock()
 scan_lock = threading.Lock()
 storage_lock = threading.RLock()
 storage_state_lock = threading.Lock()
+ai_index_lock = threading.Lock()
 storage_state = {"running": False, "path": ".", "copied": 0, "total": 0,
                  "error": None, "warning": None}
+ai_index_state = {"running": False, "user": None, "processed": 0, "total": 0,
+                  "error": None, "cancelled": False}
 
 app = Flask(__name__)
 def load_secret_key():
@@ -120,6 +123,9 @@ try:
         CREATE TABLE IF NOT EXISTS rate_limits(key TEXT PRIMARY KEY, window_start REAL NOT NULL, attempts INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY, user INTEGER, hash TEXT, name TEXT,
           ext TEXT, taken TEXT, size INTEGER, fav INTEGER DEFAULT 0, trashed INTEGER, UNIQUE(user,hash));
+        CREATE TABLE IF NOT EXISTS asset_ai(asset INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+          user INTEGER NOT NULL, caption TEXT NOT NULL, ocr_text TEXT NOT NULL, tags TEXT NOT NULL,
+          model TEXT NOT NULL, indexed_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, user INTEGER, name TEXT);
         CREATE TABLE IF NOT EXISTS album_assets(album INTEGER REFERENCES albums(id) ON DELETE CASCADE,
           asset INTEGER REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album,asset));
@@ -133,6 +139,12 @@ try:
         user_columns = [row[1] for row in connection.execute("PRAGMA table_info(users)")]
         if "auth_version" not in user_columns:
             connection.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1")
+        if "ai_consent" not in user_columns:
+            connection.execute("ALTER TABLE users ADD COLUMN ai_consent INTEGER NOT NULL DEFAULT 0")
+        connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('ai_enabled','0')")
+        connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('ai_base_url','https://api.openai.com/v1')")
+        connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('ai_model','gpt-4o-mini')")
+        connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('ai_api_key','')")
         connection.execute("CREATE INDEX IF NOT EXISTS assets_user_taken ON assets(user, taken)")
         connection.execute("CREATE INDEX IF NOT EXISTS albums_user_name ON albums(user, name)")
         connection.execute("CREATE INDEX IF NOT EXISTS rate_limits_window ON rate_limits(window_start)")
@@ -378,6 +390,41 @@ def signup_enabled():
     row = db().execute("SELECT value FROM settings WHERE key='signup_enabled'").fetchone()
     return row is not None and row["value"] == "1"
 
+def get_ai_config():
+    values = {row["key"]: row["value"] for row in db().execute(
+        "SELECT key,value FROM settings WHERE key IN ('ai_enabled','ai_base_url','ai_model','ai_api_key')"
+    )}
+    return {
+        "enabled": values.get("ai_enabled") == "1",
+        "base_url": values.get("ai_base_url", "https://api.openai.com/v1"),
+        "model": values.get("ai_model", "gpt-4o-mini"),
+        "api_key": values.get("ai_api_key", ""),
+    }
+
+def normalize_ai_base_url(value):
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValueError("Enter a valid HTTPS API base URL.")
+    try:
+        parsed = urlsplit(value.strip())
+        host = parsed.hostname.lower().rstrip(".") if parsed.hostname else ""
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("Enter a valid HTTPS API base URL.") from error
+    if (parsed.scheme != "https" or not host or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or port not in (None, 443)
+            or host == "localhost" or host.endswith((".localhost", ".local", ".internal"))):
+        raise ValueError("Use a public HTTPS API URL without credentials, query strings, or custom ports.")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise ValueError("The cloud API URL cannot use a private or local IP address.")
+    path = parsed.path.rstrip("/")
+    if "\\" in path or any(part in {".", ".."} for part in path.split("/")) or path.endswith("/chat/completions"):
+        raise ValueError("Enter the API base URL, not a completion URL.")
+    return f"https://{host}{path}"
+
 @app.get("/")
 def index(): return send_file("static/index.html")
 
@@ -554,6 +601,229 @@ def admin_storage():
             return jsonify(error="Could not start the storage change."), 500
     return jsonify(ok=True, path=current_path, target_path=new_path), 202
 
+def analyze_image_with_cloud(preview, config):
+    if len(preview) > 5 * 1024 * 1024:
+        raise ValueError("The generated preview is too large to send to the AI provider.")
+    image_data = base64.b64encode(preview).decode("ascii")
+    prompt = (
+        "Describe this photo accurately in one concise sentence. Extract clearly visible text exactly; "
+        "use an empty string if there is none. Add up to 12 short, objective search tags. "
+        "Do not identify people, infer sensitive traits, or guess details. "
+        "Return only a JSON object with string fields caption and ocr_text and a string-array field tags."
+    )
+    body = json.dumps({
+        "model": config["model"],
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}},
+            ],
+        }],
+        "temperature": 0,
+        "max_tokens": 350,
+    }).encode("utf-8")
+    endpoint = config["base_url"] + "/chat/completions"
+    req = urllib.request.Request(
+        endpoint, data=body,
+        headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, file, code, message, headers, new_url):
+            return None
+    try:
+        with urllib.request.build_opener(NoRedirectHandler).open(req, timeout=45) as response:
+            raw = response.read(1_000_001)
+    except urllib.error.HTTPError as error:
+        raise ValueError(f"The AI provider returned HTTP {error.code}. Check the API key and model.") from None
+    except (urllib.error.URLError, TimeoutError):
+        raise ValueError("Could not reach the AI provider. Check the server’s internet connection.") from None
+    if len(raw) > 1_000_000:
+        raise ValueError("The AI provider response was too large.")
+    try:
+        result = json.loads(raw)
+        content = result["choices"][0]["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        parsed = json.loads(content)
+    except (ValueError, TypeError, KeyError, IndexError):
+        raise ValueError("The AI provider returned an invalid response. Check the selected model.") from None
+    caption = parsed.get("caption")
+    ocr_text = parsed.get("ocr_text", "")
+    tags = parsed.get("tags", [])
+    if not isinstance(caption, str) or not caption.strip() or not isinstance(ocr_text, str) or not isinstance(tags, list):
+        raise ValueError("The AI provider returned incomplete photo details.")
+    tags = [tag.strip()[:80] for tag in tags if isinstance(tag, str) and tag.strip()][:12]
+    return caption.strip()[:1200], ocr_text.strip()[:4000], json.dumps(tags, ensure_ascii=False)
+
+def ai_index_worker(uid, config):
+    extensions = sorted(IMG)
+    placeholders = ",".join("?" for _ in extensions)
+    try:
+        with app.app_context():
+            pending = db().execute(
+                f"SELECT a.id,a.hash FROM assets a LEFT JOIN asset_ai i "
+                f"ON i.asset=a.id AND i.model=? WHERE a.user=? AND a.trashed IS NULL "
+                f"AND a.ext IN ({placeholders}) AND i.asset IS NULL ORDER BY a.taken DESC",
+                (config["model"], uid, *extensions),
+            ).fetchall()
+            for row in pending:
+                with ai_index_lock:
+                    if ai_index_state["cancelled"]:
+                        break
+                user = db().execute("SELECT ai_consent FROM users WHERE id=?", (uid,)).fetchone()
+                if not user or not user["ai_consent"]:
+                    break
+                try:
+                    with storage_lock:
+                        preview_path = os.path.join(storage_root(), "previews", f"{row['hash']}.jpg")
+                        with open(preview_path, "rb") as image_file:
+                            preview = image_file.read(5 * 1024 * 1024 + 1)
+                    caption, ocr_text, tags = analyze_image_with_cloud(preview, config)
+                    with ai_index_lock:
+                        if ai_index_state["cancelled"]:
+                            break
+                    if not db().execute(
+                        "SELECT 1 FROM users WHERE id=? AND ai_consent=1", (uid,)
+                    ).fetchone():
+                        break
+                    with db():
+                        db().execute(
+                            "INSERT INTO asset_ai(asset,user,caption,ocr_text,tags,model,indexed_at) "
+                            "SELECT id,?,?,?,?,?,? FROM assets WHERE id=? AND user=? AND trashed IS NULL "
+                            "ON CONFLICT(asset) DO UPDATE SET user=excluded.user,caption=excluded.caption,"
+                            "ocr_text=excluded.ocr_text,tags=excluded.tags,model=excluded.model,indexed_at=excluded.indexed_at",
+                            (uid, caption, ocr_text, tags, config["model"], time.time(), row["id"], uid),
+                        )
+                except (OSError, ValueError) as error:
+                    app.logger.warning("Cloud AI indexing stopped: %s", error)
+                    with ai_index_lock:
+                        ai_index_state["error"] = str(error)
+                    break
+                with ai_index_lock:
+                    ai_index_state["processed"] += 1
+    except sqlite3.Error:
+        app.logger.exception("Cloud AI indexing database operation failed.")
+        with ai_index_lock:
+            ai_index_state["error"] = "The AI index could not be saved. Check server storage and try again."
+    finally:
+        with ai_index_lock:
+            ai_index_state["running"] = False
+            ai_index_state["cancelled"] = False
+
+def ai_index_counts(uid, model):
+    extensions = sorted(IMG)
+    placeholders = ",".join("?" for _ in extensions)
+    total = db().execute(
+        f"SELECT count(*) FROM assets WHERE user=? AND trashed IS NULL AND ext IN ({placeholders})",
+        (uid, *extensions),
+    ).fetchone()[0]
+    pending = db().execute(
+        f"SELECT count(*) FROM assets a LEFT JOIN asset_ai i ON i.asset=a.id AND i.model=? "
+        f"WHERE a.user=? AND a.trashed IS NULL AND a.ext IN ({placeholders}) AND i.asset IS NULL",
+        (model, uid, *extensions),
+    ).fetchone()[0]
+    return total - pending, total, pending
+
+@app.route("/api/admin/ai", methods=["GET", "PATCH"])
+@auth
+def admin_ai():
+    if session["uid"] != 1:
+        abort(403)
+    config = get_ai_config()
+    if request.method == "GET":
+        return jsonify(enabled=config["enabled"], configured=bool(config["api_key"]),
+                       base_url=config["base_url"], model=config["model"])
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        return jsonify(error="Choose whether cloud AI is enabled."), 400
+    try:
+        base_url = normalize_ai_base_url(body.get("base_url", config["base_url"]))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    model = body.get("model", config["model"])
+    api_key = body.get("api_key", "")
+    clear_key = body.get("clear_api_key", False)
+    if (not isinstance(model, str) or not model.strip() or len(model.strip()) > 128
+            or not isinstance(api_key, str) or len(api_key) > 512
+            or not isinstance(clear_key, bool)):
+        return jsonify(error="Enter a valid model and API key."), 400
+    api_key = api_key.strip()
+    if api_key and any(not char.isprintable() for char in api_key):
+        return jsonify(error="The API key contains invalid characters."), 400
+    saved_key = "" if clear_key else api_key or config["api_key"]
+    if body["enabled"] and not saved_key:
+        return jsonify(error="Add a cloud API key before enabling AI search."), 400
+    with db():
+        db().executemany(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (("ai_enabled", "1" if body["enabled"] else "0"),
+             ("ai_base_url", base_url), ("ai_model", model.strip()), ("ai_api_key", saved_key)),
+        )
+    with ai_index_lock:
+        ai_index_state["cancelled"] = True
+    return jsonify(enabled=body["enabled"], configured=bool(saved_key),
+                   base_url=base_url, model=model.strip())
+
+@app.get("/api/ai/status")
+@auth
+def ai_status():
+    config = get_ai_config()
+    uid = session["uid"]
+    user = db().execute("SELECT ai_consent FROM users WHERE id=?", (uid,)).fetchone()
+    indexed, total, pending = ai_index_counts(uid, config["model"])
+    with ai_index_lock:
+        job = dict(ai_index_state) if ai_index_state["user"] == uid else {
+            "running": False, "processed": 0, "total": 0, "error": None,
+        }
+    return jsonify(available=config["enabled"] and bool(config["api_key"]),
+                   consented=bool(user and user["ai_consent"]), indexed=indexed,
+                   total=total, pending=pending, job=job)
+
+@app.post("/api/ai/index")
+@auth
+def start_ai_index():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("consent") is not True:
+        return jsonify(error="Confirm that your photo previews may be sent to the configured cloud AI provider."), 400
+    config = get_ai_config()
+    if not config["enabled"] or not config["api_key"]:
+        return jsonify(error="Cloud AI search is not configured by the library admin."), 409
+    uid = session["uid"]
+    with ai_index_lock:
+        if ai_index_state["running"]:
+            return jsonify(error="Another AI indexing job is already running."), 409
+        indexed, total, pending = ai_index_counts(uid, config["model"])
+        if not pending:
+            with db():
+                db().execute("UPDATE users SET ai_consent=1 WHERE id=?", (uid,))
+            return jsonify(ok=True, indexed=indexed, pending=0), 200
+        with db():
+            db().execute("UPDATE users SET ai_consent=1 WHERE id=?", (uid,))
+        ai_index_state.update(running=True, user=uid, processed=0, total=pending,
+                              error=None, cancelled=False)
+        try:
+            threading.Thread(target=ai_index_worker, args=(uid, config), daemon=True).start()
+        except RuntimeError:
+            ai_index_state.update(running=False, error="Could not start AI indexing.")
+            app.logger.exception("Could not start the cloud AI indexing thread.")
+            return jsonify(error="Could not start AI indexing."), 500
+    return jsonify(ok=True, indexed=indexed, pending=pending), 202
+
+@app.delete("/api/ai/consent")
+@auth
+def revoke_ai_consent():
+    uid = session["uid"]
+    with ai_index_lock:
+        if ai_index_state["running"] and ai_index_state["user"] == uid:
+            ai_index_state["cancelled"] = True
+        with db():
+            db().execute("UPDATE users SET ai_consent=0 WHERE id=?", (uid,))
+            db().execute("DELETE FROM asset_ai WHERE user=?", (uid,))
+    return jsonify(ok=True)
+
 @app.post("/api/password")
 @auth
 def change_password():
@@ -718,7 +988,16 @@ def assets():
     sql += " AND trashed=1" if a.get("view")=="trash" else " AND trashed IS NULL"
     if a.get("view")=="fav": sql += " AND fav=1"
     if a.get("album"): sql += " AND id IN (SELECT asset FROM album_assets WHERE album=?)"; p.append(a["album"])
-    if a.get("q"): sql += " AND (name LIKE ? OR taken LIKE ?)"; p += [f"%{a['q']}%"]*2
+    if a.get("q"):
+        pattern = f"%{a['q']}%"
+        consent = db().execute("SELECT ai_consent FROM users WHERE id=?", (session["uid"],)).fetchone()
+        sql += " AND (name LIKE ? OR taken LIKE ?"
+        p += [pattern, pattern]
+        if consent and consent["ai_consent"]:
+            sql += " OR id IN (SELECT asset FROM asset_ai WHERE user=? AND "
+            sql += "(caption LIKE ? OR ocr_text LIKE ? OR tags LIKE ?))"
+            p += [session["uid"], pattern, pattern, pattern]
+        sql += ")"
     return jsonify([dict(r) for r in db().execute(sql+" ORDER BY taken DESC", p)])
 
 @app.get("/file/<any(thumb,preview,original):kind>/<int:i>")

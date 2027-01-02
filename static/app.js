@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, updateTimer, storageTimer, dismissedUpdateSha = "", lastLatestSha = "", dragDepth = 0;
+let view = "", list = [], albums = [], current = 0, authMode = "login", canCreateAccount = false, themeMode = "system", slideshow, searchTimer, scanTimer, updateTimer, storageTimer, aiIndexTimer, dismissedUpdateSha = "", lastLatestSha = "", dragDepth = 0;
 
 const element = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 const button = (label, action, className = "") => element("button", { type: "button", textContent: label, onclick: action, className });
@@ -91,6 +91,8 @@ function showAuth() {
   clearInterval(updateTimer);
   updateTimer = null;
   clearTimeout(scanTimer);
+  clearTimeout(aiIndexTimer);
+  aiIndexTimer = null;
 }
 
 function setAuthMode(mode) {
@@ -148,9 +150,53 @@ async function load() {
   document.querySelectorAll("[data-v]").forEach(item => item.classList.toggle("on", item.dataset.v === view));
   setPageHeading();
   render();
+  refreshAiStatus().catch(error => {
+    if (error.status !== 401) $("#aiStatus").textContent = error.message;
+  });
   if (!updateTimer) {
     checkForUpdates();
     updateTimer = setInterval(checkForUpdates, 30 * 60 * 1000);
+  }
+}
+
+async function refreshAiStatus() {
+  const indexButton = $("#aiIndex");
+  const status = $("#aiStatus");
+  const revoke = $("#aiRevoke");
+  const result = await api("/api/ai/status");
+  clearTimeout(aiIndexTimer);
+  aiIndexTimer = null;
+  if (!result.available) {
+    indexButton.hidden = true;
+    status.hidden = true;
+    revoke.hidden = true;
+    return;
+  }
+  status.hidden = false;
+  revoke.hidden = !result.consented;
+  if (!result.consented) {
+    indexButton.hidden = false;
+    indexButton.disabled = false;
+    $("#aiIndexLabel").textContent = "Enable AI search";
+    status.textContent = "Cloud AI is available. Enable it to analyze your photo previews.";
+  } else if (result.job.running) {
+    indexButton.hidden = false;
+    indexButton.disabled = true;
+    $("#aiIndexLabel").textContent = "Indexing photos…";
+    status.textContent = `Analyzing ${result.job.processed} of ${result.job.total} photos for your private search.`;
+    aiIndexTimer = setTimeout(() => refreshAiStatus().catch(error => {
+      status.textContent = error.message;
+    }), 1200);
+  } else if (result.pending) {
+    indexButton.hidden = false;
+    indexButton.disabled = false;
+    $("#aiIndexLabel").textContent = `Index ${result.pending} photos`;
+    status.textContent = result.job.error || `${result.indexed} of ${result.total} photos indexed.`;
+  } else {
+    indexButton.hidden = false;
+    indexButton.disabled = true;
+    $("#aiIndexLabel").textContent = "AI search ready";
+    status.textContent = result.job.error || `AI search is ready for ${result.indexed} photos.`;
   }
 }
 
@@ -209,7 +255,10 @@ function render() {
       label.append(element("b", { textContent: "▶" }), element("span", { textContent: asset.name }));
       tile.append(label);
     } else {
-      tile.append(element("img", { src: `/file/thumb/${asset.id}`, alt: "", loading: "lazy" }));
+      tile.append(
+        element("img", { src: `/file/thumb/${asset.id}`, alt: "", loading: "lazy" }),
+        element("span", { className: "tile-caption", textContent: asset.name })
+      );
     }
     grid.append(tile);
   });
@@ -423,12 +472,19 @@ async function showFolders(method, path) {
 }
 
 async function loadAdminPanel() {
-  const [settings, result, storage] = await Promise.all([
+  const [settings, result, storage, ai] = await Promise.all([
     api("/api/admin/settings"),
     api("/api/admin/users"),
-    api("/api/admin/storage")
+    api("/api/admin/storage"),
+    api("/api/admin/ai")
   ]);
   $("#signupEnabled").checked = settings.signup_enabled;
+  $("#aiProvider").value = ai.enabled ? "openai-compatible" : "off";
+  $("#aiBaseUrl").value = ai.base_url;
+  $("#aiModel").value = ai.model;
+  $("#aiApiKey").value = "";
+  $("#aiKeyState").textContent = ai.configured ? "Key saved; it won’t be shown again." : "No key saved.";
+  $("#aiConfigMsg").textContent = "";
   $("#storageCurrent").textContent = `Current location: ${storage.absolute_path}`;
   if (!storage.migration.running) {
     $("#storagePath").value = storage.path === "." ? "" : storage.path;
@@ -603,6 +659,80 @@ $("#storageForm").addEventListener("submit", async event => {
     $("#storageMsg").textContent = error.message;
   } finally {
     if (!$("#storagePath").disabled) submit.disabled = false;
+  }
+});
+$("#aiForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const save = $("#aiSave");
+  save.disabled = true;
+  $("#aiConfigMsg").textContent = "Saving AI settings…";
+  try {
+    const ai = await api("/api/admin/ai", options({
+      enabled: $("#aiProvider").value === "openai-compatible",
+      base_url: $("#aiBaseUrl").value.trim(),
+      model: $("#aiModel").value.trim(),
+      api_key: $("#aiApiKey").value
+    }, "PATCH"));
+    $("#aiApiKey").value = "";
+    $("#aiKeyState").textContent = ai.configured ? "Key saved; it won’t be shown again." : "No key saved.";
+    $("#aiConfigMsg").textContent = ai.enabled
+      ? "Cloud AI is enabled. Each user must opt in before their previews are analyzed."
+      : "Cloud AI is off.";
+    await refreshAiStatus();
+  } catch (error) {
+    $("#aiConfigMsg").textContent = error.message;
+  } finally {
+    save.disabled = false;
+  }
+});
+$("#aiClear").addEventListener("click", async () => {
+  const clear = $("#aiClear");
+  clear.disabled = true;
+  $("#aiConfigMsg").textContent = "Removing the saved key…";
+  try {
+    await api("/api/admin/ai", options({
+      enabled: false,
+      base_url: $("#aiBaseUrl").value.trim(),
+      model: $("#aiModel").value.trim(),
+      clear_api_key: true
+    }, "PATCH"));
+    $("#aiApiKey").value = "";
+    $("#aiProvider").value = "off";
+    $("#aiKeyState").textContent = "No key saved.";
+    $("#aiConfigMsg").textContent = "The cloud API key was removed.";
+    await refreshAiStatus();
+  } catch (error) {
+    $("#aiConfigMsg").textContent = error.message;
+  } finally {
+    clear.disabled = false;
+  }
+});
+$("#aiIndex").addEventListener("click", async () => {
+  const indexButton = $("#aiIndex");
+  const status = $("#aiStatus");
+  if ($("#aiRevoke").hidden && !confirm("Enable cloud AI for your library? Shoebox will send photo previews to the provider configured by your admin to create captions and extract visible text. Your original files are not sent.")) return;
+  indexButton.disabled = true;
+  status.hidden = false;
+  status.textContent = "Starting private AI indexing…";
+  try {
+    await api("/api/ai/index", options({ consent: true }));
+    await refreshAiStatus();
+  } catch (error) {
+    status.textContent = error.message;
+    indexButton.disabled = false;
+  }
+});
+$("#aiRevoke").addEventListener("click", async () => {
+  if (!confirm("Turn off AI search for your library and delete its generated captions and extracted text?")) return;
+  const revoke = $("#aiRevoke");
+  revoke.disabled = true;
+  try {
+    await api("/api/ai/consent", { method: "DELETE" });
+    await refreshAiStatus();
+  } catch (error) {
+    $("#aiStatus").textContent = error.message;
+  } finally {
+    revoke.disabled = false;
   }
 });
 $("#signupEnabled").addEventListener("change", async event => {

@@ -24,6 +24,12 @@ Shoebox is a self-hosted photo and video library. It stores uploaded originals i
 
 The administrator can also change the photo-storage folder from the Admin panel without changing environment variables. Enter a folder relative to Shoebox's writable `/data` volume (for example, `photos`); Shoebox verifies a copy of uploaded originals and generated previews before switching over. Keep enough free space for the temporary copy. Folders indexed from the read-only `/library` mount remain in place. This setting cannot select arbitrary host paths that Docker has not mounted into `/data`.
 
+## Optional cloud AI search
+
+The administrator can enable an OpenAI-compatible cloud AI provider in the Admin panel by entering its HTTPS API base URL, model, and API key. The key is kept in Shoebox's private SQLite database and is never shown again in the UI or returned by the settings API. Keep `/data` private and include it in protected backups.
+
+Cloud processing is disabled until the administrator configures it. Each user must separately opt in before Shoebox sends that user's generated JPEG photo previews to the configured provider to create captions, extract visible text, and add search tags. Original media is not sent. Search results and AI-generated metadata remain scoped to that user's library. Users can turn AI off at any time to delete their generated metadata. Video files are not AI-indexed.
+
 You can change the host bind address and port with `SHOEBOX_BIND` and `SHOEBOX_PORT`. Binding to `0.0.0.0` exposes the app to the network; only do so on a trusted network, and use HTTPS for credentials and session cookies.
 
 ## Run the Docker image directly
