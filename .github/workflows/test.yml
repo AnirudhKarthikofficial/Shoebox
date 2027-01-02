@@ -44,5 +44,6 @@ jobs:
             sleep 2
           done
           curl --fail --silent http://127.0.0.1:18095/healthz
-          app_uid="$(docker compose exec -T shoebox python -c 'import os; print(next(str(os.stat("/proc/" + pid).st_uid) for pid in os.listdir("/proc") if pid.isdigit() and b"gunicorn" in open("/proc/" + pid + "/cmdline", "rb").read()))')"
+          # PID 1 (tini) keeps the original command line; the exec probe also contains "gunicorn".
+          app_uid="$(docker compose exec -T shoebox python -c 'import os; print(next(str(os.stat("/proc/" + pid).st_uid) for pid in os.listdir("/proc") if pid.isdigit() and int(pid) not in (1, os.getpid()) and b"gunicorn" in open("/proc/" + pid + "/cmdline", "rb").read()))')"
           test "$app_uid" = "10001"
