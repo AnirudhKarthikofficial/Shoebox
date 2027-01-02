@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 ARG APP_VERSION=development
 ENV APP_VERSION=$APP_VERSION DATA_DIR=/data HOME=/tmp
 WORKDIR /app
