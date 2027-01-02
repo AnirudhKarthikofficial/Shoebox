@@ -243,6 +243,17 @@
     <a id="updateCommit" class="update-commit" href="https://github.com/AnirudhKarthikofficial/Shoebox/commits/main" target="_blank" rel="noopener noreferrer">View the latest GitHub update <span aria-hidden="true">↗</span></a>
   </dialog>
 
+  <dialog id="shareDlg" class="share-dialog" aria-labelledby="shareTitle" aria-describedby="shareDescription">
+    <div class="dialog-heading"><div><p class="eyebrow">LINK SHARING</p><h2 id="shareTitle">Your share link is ready.</h2></div><button id="shareClose" class="icon-button" type="button" aria-label="Close share link">×</button></div>
+    <p id="shareDescription" class="dialog-copy">Anyone with this link can view the shared photos. Keep it private if you only want certain people to see them.</p>
+    <label class="share-link-label" for="shareUrl">Public share link</label>
+    <div class="share-link-row">
+      <input id="shareUrl" type="text" readonly aria-label="Public share link">
+      <button id="copyShareLink" class="button button-primary" type="button">Copy link</button>
+    </div>
+    <p id="shareMsg" class="dialog-message" role="status" aria-live="polite"></p>
+  </dialog>
+
   <script src="/static/app.js" defer></script>
 </body>
 </html>

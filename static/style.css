@@ -233,7 +233,7 @@ kbd { padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; color
 
 dialog { max-width: min(94vw, 560px); padding: 32px; border: 1px solid color-mix(in srgb, var(--line), transparent 12%); border-radius: 26px; background: var(--panel); color: var(--fg); box-shadow: 0 35px 100px rgb(7 20 13 / 25%), var(--shadow); }
 dialog::backdrop { background: rgb(10 21 16 / 66%); backdrop-filter: blur(8px); animation: backdrop-in .2s both; }
-.setup-dialog[open], .admin-dialog[open], .account-dialog[open], .viewer-dialog[open], .folders-dialog[open] { animation: dialog-in .24s both cubic-bezier(.2,.75,.25,1); }
+.setup-dialog[open], .admin-dialog[open], .account-dialog[open], .viewer-dialog[open], .folders-dialog[open], .share-dialog[open] { animation: dialog-in .24s both cubic-bezier(.2,.75,.25,1); }
 .setup-dialog { width: min(94vw, 510px); }
 .dialog-mark { margin-bottom: 19px; }
 .setup-dialog .eyebrow { color: var(--acc); }
@@ -281,6 +281,16 @@ dialog::backdrop { background: rgb(10 21 16 / 66%); backdrop-filter: blur(8px); 
 .viewer-album-select { min-height: 42px; max-width: 150px; padding: 0 30px 0 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 12px; }
 .folders-dialog { width: min(94vw, 520px); }
 .update-dialog { width: min(94vw, 550px); }
+.share-dialog { width: min(94vw, 560px); }
+.share-link-label { display: block; margin-bottom: 7px; font-size: 12px; font-weight: 650; }
+.share-link-row { display: flex; align-items: center; gap: 9px; }
+.share-link-row input {
+  width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel-soft);
+  color: var(--fg); font: inherit; font-size: 12px; user-select: all;
+}
+.share-link-row input:focus { border-color: var(--focus); outline: 0; box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus), transparent 82%); }
+.share-link-row .button { flex: 0 0 auto; }
 .update-steps { display: grid; gap: 14px; margin: 20px 0; padding: 0; list-style: none; }
 .update-steps li { display: flex; align-items: flex-start; gap: 11px; }
 .update-steps li > span { display: grid; flex: 0 0 auto; width: 27px; height: 27px; place-items: center; border-radius: 9px; background: color-mix(in srgb, var(--acc), transparent 88%); color: var(--acc); font-size: 11px; font-weight: 750; }
@@ -443,6 +453,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .viewer-album-select { min-height: 40px; }
   .input-with-action, .folder-form { flex-direction: column; }
   .input-with-action .button, .folder-form .button { width: 100%; }
+  .share-link-row { align-items: stretch; flex-direction: column; }
+  .share-link-row .button { width: 100%; }
   .user-form { grid-template-columns: 1fr; }
   .user-form label, .user-form label:nth-of-type(2),
   .user-form input:nth-of-type(1), .user-form input:nth-of-type(2),

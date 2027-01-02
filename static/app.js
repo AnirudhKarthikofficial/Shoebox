@@ -58,6 +58,31 @@ async function api(url, request = {}) {
 const post = (url, body) => api(url, options(body));
 const isVideo = asset => ["mp4", "mov", "webm", "m4v"].includes(asset.ext);
 
+function showShareLink(url) {
+  $("#shareUrl").value = url;
+  $("#shareMsg").textContent = "Copy the link or select it to copy manually.";
+  $("#shareDlg").showModal();
+}
+
+async function copyShareLink() {
+  const input = $("#shareUrl");
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+    input.focus();
+    input.select();
+    $("#shareMsg").textContent = "Clipboard access is unavailable here. The link is selected; copy it manually.";
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(input.value);
+    $("#shareMsg").textContent = "Link copied. You can paste it anywhere.";
+  } catch (error) {
+    console.warn("Could not copy the share link.", error);
+    input.focus();
+    input.select();
+    $("#shareMsg").textContent = "Automatic copying was blocked. The link is selected; copy it manually.";
+  }
+}
+
 function applyTheme(mode, persist = false) {
   themeMode = ["system", "light", "dark"].includes(mode) ? mode : "system";
   if (themeMode === "system") delete document.documentElement.dataset.theme;
@@ -346,9 +371,7 @@ function open(index) {
     actions.append(viewerButton("Share", "share", async () => {
       try {
         const shared = await post(`/api/assets/${asset.id}/share`);
-        const url = new URL(shared.url, location.origin).href;
-        await navigator.clipboard.writeText(url);
-        $("#status").textContent = "Public share link copied.";
+        showShareLink(new URL(shared.url, location.origin).href);
       } catch (error) {
         $("#status").textContent = error.message;
       }
@@ -616,6 +639,8 @@ $("#updateDismiss").addEventListener("click", () => {
   dismissedUpdateSha = lastLatestSha;
   $("#updateBanner").hidden = true;
 });
+$("#shareClose").addEventListener("click", () => $("#shareDlg").close());
+$("#copyShareLink").addEventListener("click", copyShareLink);
 $("#themeToggle").addEventListener("click", () => {
   const modes = ["system", "light", "dark"];
   applyTheme(modes[(modes.indexOf(themeMode) + 1) % modes.length], true);
@@ -662,9 +687,7 @@ $("#shareAlbum").addEventListener("click", async () => {
   if (!albumId) return;
   try {
     const shared = await post(`/api/albums/${albumId}/share`);
-    const url = new URL(shared.url, location.origin).href;
-    await navigator.clipboard.writeText(url);
-    $("#status").textContent = "Album share link copied.";
+    showShareLink(new URL(shared.url, location.origin).href);
   } catch (error) {
     $("#status").textContent = error.message;
   }
