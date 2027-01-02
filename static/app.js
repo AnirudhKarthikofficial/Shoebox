@@ -10,6 +10,7 @@ const viewerPaths = {
   trash: "M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 5v5m4-5v5",
   restore: "M3 7v5h5M3.5 12a8.5 8.5 0 1 1 2.4 6",
   download: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m4-5 5 5 5-5m-5 5V3",
+  share: "M18 8a3 3 0 1 0-2.8-4M6 14a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm12 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM8.6 15.6l6.8-3.2M8.6 18.4l6.8 3.2",
   close: "m18 6-12 12M6 6l12 12"
 };
 const viewerButton = (label, icon, action, className = "", filled = false) => {
@@ -130,6 +131,8 @@ function setPageHeading() {
   const title = view === "fav" ? "Favorites" : view === "trash" ? "Recently deleted"
     : selectedAlbum && selectedAlbum.value ? selectedAlbum.textContent : "All photos";
   $("#pageTitle").textContent = title;
+  $("#shareAlbum").hidden = !(selectedAlbum && selectedAlbum.value);
+  $("#albumActions").hidden = !(selectedAlbum && selectedAlbum.value);
 }
 
 async function load() {
@@ -340,6 +343,30 @@ function open(index) {
       select.className = "viewer-album-select";
       actions.append(select);
     }
+    actions.append(viewerButton("Share", "share", async () => {
+      try {
+        const shared = await post(`/api/assets/${asset.id}/share`);
+        const url = new URL(shared.url, location.origin).href;
+        await navigator.clipboard.writeText(url);
+        $("#status").textContent = "Public share link copied.";
+      } catch (error) {
+        $("#status").textContent = error.message;
+      }
+    }, "viewer-action-secondary"));
+    actions.append(viewerButton("Edit tags", "favorite", async () => {
+      try {
+        const current = await api(`/api/assets/${asset.id}/tags`);
+        const tags = prompt("Tags, separated by commas.", current.tags.join(", "));
+        if (tags === null) return;
+        await api(`/api/assets/${asset.id}/tags`, options({
+          tags: tags.split(",").map(tag => tag.trim()).filter(Boolean)
+        }, "PUT"));
+        $("#status").textContent = "Tags updated.";
+        await load();
+      } catch (error) {
+        $("#status").textContent = error.message;
+      }
+    }, "viewer-action-secondary"));
     actions.append(viewerButton("Move to recently deleted", "trash", () => act("trash"), "viewer-action-danger"));
   }
   actions.append(viewerButton("Download", "download", () => {
@@ -493,7 +520,20 @@ async function loadAdminPanel() {
   $("#userList").replaceChildren(...result.users.map(user => {
     const row = element("li");
     row.append(element("span", { textContent: user.name }));
-    if (user.id === 1) row.append(element("span", { className: "admin-badge", textContent: "Admin" }));
+    if (user.id === 1) {
+      row.append(element("span", { className: "admin-badge", textContent: "Admin" }));
+    } else {
+      const remove = button("Remove", async () => {
+        if (!confirm(`Remove ${user.name}? Their private photos and albums will be permanently deleted.`)) return;
+        try {
+          await api(`/api/admin/users/${user.id}`, { method: "DELETE" });
+          await loadAdminPanel();
+        } catch (error) {
+          $("#adminMsg").textContent = error.message;
+        }
+      }, "text-button");
+      row.append(remove);
+    }
     return row;
   }));
 }
@@ -590,6 +630,41 @@ $("#newAl").addEventListener("click", async () => {
   try {
     await post("/api/albums", { name: name.trim() });
     await load();
+  } catch (error) {
+    $("#status").textContent = error.message;
+  }
+});
+$("#renameAl").addEventListener("click", async () => {
+  const albumId = $("#albums").value;
+  if (!albumId) return;
+  const name = prompt("Rename this album.", $("#albums").selectedOptions[0].textContent);
+  if (!name || !name.trim()) return;
+  try {
+    await api(`/api/albums/${albumId}`, options({ name: name.trim() }, "PATCH"));
+    await load();
+  } catch (error) {
+    $("#status").textContent = error.message;
+  }
+});
+$("#deleteAl").addEventListener("click", async () => {
+  const albumId = $("#albums").value;
+  if (!albumId || !confirm("Delete this album? Photos in it will not be deleted.")) return;
+  try {
+    await api(`/api/albums/${albumId}`, { method: "DELETE" });
+    $("#albums").value = "";
+    await load();
+  } catch (error) {
+    $("#status").textContent = error.message;
+  }
+});
+$("#shareAlbum").addEventListener("click", async () => {
+  const albumId = $("#albums").value;
+  if (!albumId) return;
+  try {
+    const shared = await post(`/api/albums/${albumId}/share`);
+    const url = new URL(shared.url, location.origin).href;
+    await navigator.clipboard.writeText(url);
+    $("#status").textContent = "Album share link copied.";
   } catch (error) {
     $("#status").textContent = error.message;
   }

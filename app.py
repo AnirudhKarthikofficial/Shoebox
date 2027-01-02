@@ -129,6 +129,12 @@ try:
         CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, user INTEGER, name TEXT);
         CREATE TABLE IF NOT EXISTS album_assets(album INTEGER REFERENCES albums(id) ON DELETE CASCADE,
           asset INTEGER REFERENCES assets(id) ON DELETE CASCADE, PRIMARY KEY(album,asset));
+        CREATE TABLE IF NOT EXISTS asset_tags(asset INTEGER REFERENCES assets(id) ON DELETE CASCADE,
+          tag TEXT NOT NULL, PRIMARY KEY(asset,tag));
+        CREATE TABLE IF NOT EXISTS asset_shares(asset INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+          token TEXT UNIQUE NOT NULL);
+        CREATE TABLE IF NOT EXISTS album_shares(album INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE,
+          token TEXT UNIQUE NOT NULL);
         CREATE TABLE IF NOT EXISTS folders(user INTEGER, path TEXT, UNIQUE(user,path));
         """)
         connection.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('signup_enabled',?)",
@@ -552,6 +558,21 @@ def admin_users():
     except sqlite3.IntegrityError:
         return jsonify(error="That username is already in use."), 409
     return jsonify(id=cursor.lastrowid, name=name), 201
+
+@app.route("/api/admin/users/<int:user_id>", methods=["DELETE"])
+@auth
+def admin_delete_user(user_id):
+    if session["uid"] != 1: abort(403)
+    if user_id == 1: return jsonify(error="The owner account cannot be removed."), 400
+    user = db().execute("SELECT id,name FROM users WHERE id=?", (user_id,)).fetchone()
+    if not user: return jsonify(error="User not found."), 404
+    with db():
+        db().execute("DELETE FROM asset_ai WHERE user=?", (user_id,))
+        db().execute("DELETE FROM assets WHERE user=?", (user_id,))
+        db().execute("DELETE FROM albums WHERE user=?", (user_id,))
+        db().execute("DELETE FROM folders WHERE user=?", (user_id,))
+        db().execute("DELETE FROM users WHERE id=?", (user_id,))
+    return jsonify(ok=True, name=user["name"])
 
 @app.route("/api/admin/settings", methods=["GET", "PATCH"])
 @auth
@@ -984,15 +1005,19 @@ def start_scan():
 @auth
 def assets():
     a = request.args
-    sql, p = "SELECT id,name,ext,taken,fav FROM assets WHERE user=?", [session["uid"]]
+    sql, p = ("SELECT assets.id,assets.name,assets.ext,assets.taken,assets.fav,"
+              "(SELECT group_concat(tag, ',') FROM asset_tags WHERE asset=assets.id) AS tags "
+              "FROM assets WHERE assets.user=?"), [session["uid"]]
     sql += " AND trashed=1" if a.get("view")=="trash" else " AND trashed IS NULL"
     if a.get("view")=="fav": sql += " AND fav=1"
     if a.get("album"): sql += " AND id IN (SELECT asset FROM album_assets WHERE album=?)"; p.append(a["album"])
     if a.get("q"):
         pattern = f"%{a['q']}%"
         consent = db().execute("SELECT ai_consent FROM users WHERE id=?", (session["uid"],)).fetchone()
-        sql += " AND (name LIKE ? OR taken LIKE ?"
+        sql += " AND (assets.name LIKE ? OR assets.taken LIKE ?"
         p += [pattern, pattern]
+        sql += " OR assets.id IN (SELECT asset FROM asset_tags WHERE tag LIKE ?)"
+        p += [pattern]
         if consent and consent["ai_consent"]:
             sql += " OR id IN (SELECT asset FROM asset_ai WHERE user=? AND "
             sql += "(caption LIKE ? OR ocr_text LIKE ? OR tags LIKE ?))"
@@ -1031,6 +1056,51 @@ def action(i, act):
                 if os.path.exists(path): os.remove(path)
     return jsonify(ok=True)
 
+@app.route("/api/assets/<int:i>/tags", methods=["GET","PUT"])
+@auth
+def asset_tags(i):
+    own(i)
+    if request.method == "PUT":
+        body = request.get_json(silent=True)
+        tags = body.get("tags") if isinstance(body, dict) else None
+        if not isinstance(tags, list) or len(tags) > 50:
+            return jsonify(error="Provide up to 50 tags."), 400
+        clean = []
+        for tag in tags:
+            if not isinstance(tag, str): continue
+            tag = " ".join(tag.strip().lower().split())
+            if tag and len(tag) <= 40 and tag not in clean:
+                clean.append(tag)
+        with db():
+            db().execute("DELETE FROM asset_tags WHERE asset=?", (i,))
+            db().executemany("INSERT INTO asset_tags(asset,tag) VALUES(?,?)",
+                             [(i, tag) for tag in clean])
+        return jsonify(tags=clean)
+    rows = db().execute("SELECT tag FROM asset_tags WHERE asset=? ORDER BY tag",(i,)).fetchall()
+    return jsonify(tags=[row["tag"] for row in rows])
+
+@app.post("/api/assets/bulk")
+@auth
+def bulk_asset_action():
+    body = request.get_json(silent=True)
+    ids, act = (body.get("ids"), body.get("action")) if isinstance(body, dict) else (None, None)
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+        return jsonify(error="Choose at least one asset."), 400
+    if act not in {"fav","trash","restore"}:
+        return jsonify(error="Unsupported bulk action."), 400
+    changed = 0
+    with storage_lock, db():
+        for asset_id in set(ids):
+            row = db().execute("SELECT id FROM assets WHERE id=? AND user=?", (asset_id, session["uid"])).fetchone()
+            if not row: continue
+            if act == "fav":
+                db().execute("UPDATE assets SET fav=1-fav WHERE id=?", (asset_id,))
+            else:
+                db().execute("UPDATE assets SET trashed=? WHERE id=?",
+                             (1 if act == "trash" else None, asset_id))
+            changed += 1
+    return jsonify(ok=True, changed=changed)
+
 @app.route("/api/albums", methods=["GET","POST"])
 @auth
 def albums():
@@ -1043,6 +1113,22 @@ def albums():
                                 (session["uid"], name.strip()[:80]))
     return jsonify([dict(r) for r in db().execute("SELECT id,name FROM albums WHERE user=? ORDER BY name",(session["uid"],))])
 
+@app.route("/api/albums/<int:al>", methods=["PATCH","DELETE"])
+@auth
+def album_manage(al):
+    album = db().execute("SELECT id,name FROM albums WHERE id=? AND user=?",(al,session["uid"])).fetchone()
+    if not album: abort(404)
+    if request.method == "DELETE":
+        with db(): db().execute("DELETE FROM albums WHERE id=?", (al,))
+        return jsonify(ok=True)
+    body = request.get_json(silent=True)
+    name = body.get("name") if isinstance(body, dict) else None
+    if not isinstance(name,str) or not name.strip():
+        return jsonify(error="Enter an album name."),400
+    name = name.strip()[:80]
+    with db(): db().execute("UPDATE albums SET name=? WHERE id=?",(name,al))
+    return jsonify(id=al,name=name)
+
 @app.post("/api/albums/<int:al>/add/<int:i>")
 @auth
 def album_add(al, i):
@@ -1050,3 +1136,102 @@ def album_add(al, i):
     if not db().execute("SELECT 1 FROM albums WHERE id=? AND user=?",(al,session["uid"])).fetchone(): abort(404)
     with db(): db().execute("INSERT OR IGNORE INTO album_assets VALUES(?,?)",(al,i))
     return jsonify(ok=True)
+
+@app.route("/api/albums/<int:al>/remove/<int:i>", methods=["DELETE"])
+@auth
+def album_remove(al, i):
+    own(i)
+    if not db().execute("SELECT 1 FROM albums WHERE id=? AND user=?",(al,session["uid"])).fetchone(): abort(404)
+    with db(): db().execute("DELETE FROM album_assets WHERE album=? AND asset=?",(al,i))
+    return jsonify(ok=True)
+
+@app.route("/api/assets/<int:i>/share", methods=["GET","POST","DELETE"])
+@auth
+def asset_share(i):
+    own(i)
+    if request.method == "DELETE":
+        with db(): db().execute("DELETE FROM asset_shares WHERE asset=?", (i,))
+        return jsonify(shared=False)
+    row = db().execute("SELECT token FROM asset_shares WHERE asset=?", (i,)).fetchone()
+    if request.method == "POST" or not row:
+        token = secrets.token_urlsafe(24)
+        with db():
+            db().execute("INSERT INTO asset_shares(asset,token) VALUES(?,?) "
+                         "ON CONFLICT(asset) DO UPDATE SET token=excluded.token", (i,token))
+        row = db().execute("SELECT token FROM asset_shares WHERE asset=?", (i,)).fetchone()
+    return jsonify(shared=True, token=row["token"], url=f"/share/{row['token']}")
+
+@app.route("/api/albums/<int:al>/share", methods=["GET","POST","DELETE"])
+@auth
+def album_share(al):
+    album = db().execute("SELECT id,name FROM albums WHERE id=? AND user=?", (al,session["uid"])).fetchone()
+    if not album: abort(404)
+    if request.method == "DELETE":
+        with db(): db().execute("DELETE FROM album_shares WHERE album=?", (al,))
+        return jsonify(shared=False)
+    row = db().execute("SELECT token FROM album_shares WHERE album=?", (al,)).fetchone()
+    if request.method == "POST" or not row:
+        token = secrets.token_urlsafe(24)
+        with db():
+            db().execute("INSERT INTO album_shares(album,token) VALUES(?,?) "
+                         "ON CONFLICT(album) DO UPDATE SET token=excluded.token", (al,token))
+        row = db().execute("SELECT token FROM album_shares WHERE album=?", (al,)).fetchone()
+    return jsonify(shared=True, token=row["token"], url=f"/share/{row['token']}",
+                   name=album["name"])
+
+@app.get("/share/<token>")
+def shared_page(token):
+    public = db().execute("SELECT 1 FROM asset_shares WHERE token=? "
+                          "UNION ALL SELECT 1 FROM album_shares WHERE token=?",(token,token)).fetchone()
+    if not public: abort(404)
+    return """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shared from Shoebox</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><main class="shared-page"><h1 id="title">Shared from Shoebox</h1><div id="grid" class="grid"></div></main>
+<script>
+fetch("/api/public/share/"+location.pathname.split("/").pop()).then(r=>{if(!r.ok)throw Error("This share link is no longer available.");return r.json()}).then(data=>{
+ document.getElementById("title").textContent=data.name||"Shared from Shoebox";
+ const grid=document.getElementById("grid");
+ data.assets.forEach(asset=>{
+  const a=document.createElement("a");a.href="/public/share/"+location.pathname.split("/").pop()+"/file/original/"+asset.id;
+  a.className="shared-tile";const img=document.createElement("img");img.src="/public/share/"+location.pathname.split("/").pop()+"/file/thumb/"+asset.id;img.alt=asset.name;a.append(img);grid.append(a);
+ });
+}).catch(error=>{document.getElementById("title").textContent=error.message});
+</script></body></html>"""
+
+@app.get("/api/public/share/<token>")
+def public_share(token):
+    asset = db().execute("SELECT assets.id,assets.name,assets.ext,assets.taken "
+                         "FROM asset_shares JOIN assets ON assets.id=asset_shares.asset "
+                         "WHERE asset_shares.token=?", (token,)).fetchone()
+    if asset:
+        return jsonify(type="asset", name=asset["name"],
+                       assets=[dict(asset)])
+    album = db().execute("SELECT albums.id,albums.name FROM album_shares "
+                         "JOIN albums ON albums.id=album_shares.album "
+                         "WHERE album_shares.token=?", (token,)).fetchone()
+    if not album:
+        abort(404)
+    assets = db().execute("SELECT assets.id,assets.name,assets.ext,assets.taken "
+                           "FROM album_assets JOIN assets ON assets.id=album_assets.asset "
+                           "WHERE album_assets.album=? AND assets.trashed IS NULL "
+                           "ORDER BY assets.taken DESC",(album["id"],)).fetchall()
+    return jsonify(type="album", name=album["name"],
+                   assets=[dict(asset) for asset in assets])
+
+@app.get("/public/share/<token>/file/<any(thumb,preview,original):kind>/<int:i>")
+def public_share_file(token, kind, i):
+    asset = db().execute("SELECT assets.* FROM asset_shares JOIN assets ON assets.id=asset_shares.asset "
+                         "WHERE asset_shares.token=? AND assets.id=?", (token,i)).fetchone()
+    if not asset:
+        album = db().execute("SELECT albums.id FROM album_shares JOIN albums ON albums.id=album_shares.album "
+                             "WHERE album_shares.token=?", (token,)).fetchone()
+        if album:
+            asset = db().execute("SELECT assets.* FROM album_assets JOIN assets ON assets.id=album_assets.asset "
+                                 "WHERE album_assets.album=? AND assets.id=?",(album["id"],i)).fetchone()
+    if not asset: abort(404)
+    with storage_lock:
+        root = storage_root()
+        if kind == "original" or asset["ext"] in VID:
+            return send_file(asset["path"] or os.path.join(root, "originals", f"{asset['hash']}.{asset['ext']}"),
+                             download_name=asset["name"], as_attachment=request.args.get("dl")=="1", conditional=True)
+        return send_file(os.path.join(root, f"{kind}s", f"{asset['hash']}.jpg"), max_age=3600)

@@ -606,6 +606,85 @@ class AdminApiTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(shoebox.DATA, "originals", f"{image_hash}.png")))
         self.assertFalse(os.path.exists(os.path.join(target_root, "originals", f"{image_hash}.png")))
 
+    def test_custom_tags_bulk_actions_album_sharing_and_user_removal(self):
+        from PIL import Image
+
+        self.assertEqual(self.create_owner().status_code, 200)
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (5, 5), "navy").save(image_bytes, format="PNG")
+        self.assertEqual(self.client.post("/api/upload", data={
+            "file": (io.BytesIO(image_bytes.getvalue()), "tagged.png"),
+        }, headers=self.headers, content_type="multipart/form-data").status_code, 200)
+        asset = self.client.get("/api/assets").get_json()[0]
+        asset_id = asset["id"]
+
+        tagged = self.client.put(f"/api/assets/{asset_id}/tags", json={
+            "tags": ["Family", "Trip", " family ", ""],
+        }, headers=self.headers)
+        self.assertEqual(tagged.status_code, 200)
+        self.assertEqual(tagged.get_json()["tags"], ["family", "trip"])
+        self.assertEqual(len(self.client.get("/api/assets?q=family").get_json()), 1)
+
+        album = self.client.post("/api/albums", json={"name": "Family Album"},
+                                 headers=self.headers)
+        self.assertEqual(album.status_code, 200)
+        album_id = self.client.get("/api/albums").get_json()[0]["id"]
+        self.assertEqual(self.client.post(
+            f"/api/albums/{album_id}/add/{asset_id}", headers=self.headers
+        ).status_code, 200)
+        shared = self.client.post(f"/api/albums/{album_id}/share", headers=self.headers)
+        self.assertEqual(shared.status_code, 200)
+        token = shared.get_json()["token"]
+        public = self.client.get(f"/api/public/share/{token}")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.get_json()["type"], "album")
+        self.assertEqual(len(public.get_json()["assets"]), 1)
+        self.assertEqual(self.client.get(f"/share/{token}").status_code, 200)
+
+        bulk = self.client.post("/api/assets/bulk", json={
+            "ids": [asset_id], "action": "trash",
+        }, headers=self.headers)
+        self.assertEqual(bulk.status_code, 200)
+        self.assertEqual(bulk.get_json()["changed"], 1)
+        self.assertEqual(len(self.client.get("/api/assets?view=trash").get_json()), 1)
+
+        renamed = self.client.patch(f"/api/albums/{album_id}", json={
+            "name": "Renamed Album",
+        }, headers=self.headers)
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.get_json()["name"], "Renamed Album")
+
+        guest_create = self.client.post("/api/admin/users", json={
+            "name": "guest-remove", "password": "guest-password",
+        }, headers=self.headers)
+        self.assertEqual(guest_create.status_code, 201)
+        guest_id = guest_create.get_json()["id"]
+        removed = self.client.delete(f"/api/admin/users/{guest_id}", headers=self.headers)
+        self.assertEqual(removed.status_code, 200)
+        self.assertEqual(self.client.delete("/api/admin/users/1", headers=self.headers).status_code, 400)
+        self.assertFalse(any(user["name"] == "guest-remove"
+                             for user in self.client.get("/api/admin/users").get_json()["users"]))
+
+    def test_asset_share_is_public_but_other_users_cannot_access_it(self):
+        from PIL import Image
+
+        self.assertEqual(self.create_owner().status_code, 200)
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (4, 4), "gold").save(image_bytes, format="PNG")
+        self.assertEqual(self.client.post("/api/upload", data={
+            "file": (io.BytesIO(image_bytes.getvalue()), "shared.png"),
+        }, headers=self.headers, content_type="multipart/form-data").status_code, 200)
+        asset_id = self.client.get("/api/assets").get_json()[0]["id"]
+        shared = self.client.post(f"/api/assets/{asset_id}/share", headers=self.headers)
+        self.assertEqual(shared.status_code, 200)
+        token = shared.get_json()["token"]
+        public = shoebox.app.test_client()
+        self.assertEqual(public.get(f"/api/public/share/{token}").status_code, 200)
+        self.assertEqual(public.get(
+            f"/public/share/{token}/file/original/{asset_id}"
+        ).status_code, 200)
+        self.assertEqual(public.get("/api/public/share/not-a-real-token").status_code, 404)
+
     def test_favicon_is_the_provided_png_asset(self):
         from PIL import Image
 
